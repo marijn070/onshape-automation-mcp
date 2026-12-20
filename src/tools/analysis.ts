@@ -6,7 +6,7 @@ import type { ToolSpec } from '../toolTypes';
 /**
  * Browser-native analysis tools — the feature/parts tree is read directly from the
  * rendered DOM (same-origin, no public-API endpoints). Feature type and the suppressed
- * flag are NOT exposed by the tree, so they are reported honestly as unavailable.
+ * flag are NOT exposed by the tree, so they are reported as unavailable.
  */
 
 function parseJson(text: string, what: string): any {
@@ -80,7 +80,7 @@ export function makeAnalysisTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] 
         properties: {
           partName: {
             type: 'string',
-            description: 'Optional case-insensitive substring filter to narrow the report to matching part(s). Browser-driven and limitation-honest: geometry details are not available.',
+            description: 'Optional case-insensitive substring filter to narrow the report to matching part(s). Browser-driven and limitation-aware: geometry details are not available.',
           },
         },
       },
@@ -152,7 +152,7 @@ export function makeAnalysisTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] 
         properties: {
           partName: {
             type: 'string',
-            description: 'Optional case-insensitive substring filter to narrow the report to matching part(s). Browser-driven and limitation-honest: the 3D bounding box is NOT available via the DOM.',
+            description: 'Optional case-insensitive substring filter to narrow the report to matching part(s). Browser-driven and limitation-aware: the 3D bounding box is NOT available via the DOM.',
           },
         },
       },
@@ -224,23 +224,6 @@ export function makeAnalysisTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] 
           lines.push('3D bounding box: NOT AVAILABLE via the DOM (no face/geometry/body data via CDP) — not reported as a real value.');
           return lines.join('\n');
         }, { kind: 'read' });
-      },
-    },
-    {
-      name: 'eval_featurescript',
-      description: 'Evaluate a FeatureScript snippet. NOT available in browser mode: no FeatureScript engine is reachable via CDP (the public v8 eval_featurescript path is intentionally not ported). Use the onshape-ts API server for this tool.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          code: {
-            type: 'string',
-            description: 'FeatureScript code to evaluate. Accepted (and ignored) in browser mode — evaluation is not supported.',
-          },
-        },
-        required: ['code'],
-      },
-      handler: async (_args) => {
-        throw new OnshapeError('not_supported', 'eval_featurescript is not available in browser mode — no featurescript engine is reachable via CDP', undefined, 'Use the onshape-ts API server for this tool / evaluate via the v14 API');
       },
     },
   ];

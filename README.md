@@ -41,14 +41,14 @@ logged-in tab (cad.onshape.com)
 
 | Tier | Mechanism | Tools |
 |------|-----------|-------|
-| **Most tools (46)** | Pure CDP/DOM — Runtime.evaluate + key/mouse events | Everything except the discovery/creation tools and the shortcut-resolution fallback tools below |
-| **7 direct v14 calls** | Same-origin `fetch()` to `/api/v14/*` inside the tab | `list_documents`, `get_document`, `list_workspaces`, `find_part_studios`, `get_unit_info`, `create_document`, `create_part_studio` |
+| **Most tools (47)** | Pure CDP/DOM — Runtime.evaluate + key/mouse events | Everything except the discovery tools and the shortcut-resolution fallback tools below |
+| **6 direct v14 calls** | Same-origin `fetch()` to `/api/v14/*` inside the tab | `list_documents`, `get_document`, `list_workspaces`, `find_part_studios`, `get_unit_info`, `create_document` |
 | **8 shortcut-resolution fallbacks** | CDP-first; `fetch()` to `/api/v14/keyboardshortcuts/users/<id>` **only if** the live DOM can't locate the control | `create_sketch_line`, `create_sketch_arc`, `create_sketch_dimension`, `create_sketch_constraint`, `create_loft`, `create_sweep`, `create_enclose`, `create_rib` |
 
 (`create_sketch_circle` hardcodes `KeyC` after a one-time verification against the v14 shortcut table — it does not call v14 at call time. `eval_featurescript` is `not_supported` by design — no FeatureScript engine is reachable from the browser.)
 
-- `src/shim.ts` — `resolveTabId()` (env or first `cad.onshape.com` tab), `evaluate()`, and `v14()` (in-page fetch; non-2xx and in-page failures become `OnshapeError('api')`).
-- `src/rateLimiter.ts` — one action in flight; failures do not wedge the queue.
+- `src/shim.ts` — `resolveTabId()` (env or first `cad.onshape.com` tab), `evaluate()`, and `v14()` (in-page fetch; non-2xx and in-page errors become `OnshapeError('api')`).
+- `src/rateLimiter.ts` — one action in flight; errors do not wedge the queue.
 - `src/tools/*.ts` — one module per category; `buildTools()` in the registry merges them.
 - `src/registry.ts` — `buildTools()` = all real tools, 0 stubs.
 
@@ -89,12 +89,37 @@ Start any Chromium with remote debugging (e.g. `--remote-debugging-port=9222`), 
 
 Heads-up about the CDP tab scan: the default tab lookup matches the first page whose URL contains `cad.onshape.com`. If you have several, set `ONSHAPE_AUTOMATION_TAB` explicitly (from `http://127.0.0.1:9222/json/list`).
 
+## Recording an interaction trace
+
+To build a tool against a real success case (the "record, then replay" methodology), capture the user's actual clicks/keystrokes in the UI:
+
+1. **Install the recorder** (once per tab/session):
+   ```bash
+   bun run scripts/install-observer.mjs
+   ```
+   Injects a MutationObserver + capture-phase click/keydown/input/change listeners into the live tab. Every interaction is appended to `window.__domLog` (capped at 8000 entries). Read-only — no fetch/XHR hooks, nothing external leaves the page. Idempotent (safe to re-run).
+
+2. **Dump the trace** (background, keeps running until you Ctrl-C):
+   ```bash
+   bun run scripts/record-interactions.mjs <output.jsonl>
+   ```
+   Polls `window.__domLog` every 2s and appends fresh events as JSONL lines: `{t, kind, x, y, tag, text, cls, id, inDialog, key, nodes, ...}`.
+
+3. **Jesse performs the interaction in the UI** (narrate it; every click is captured). Kill the dumper with Ctrl-C when done.
+
+4. Feed the trace to the coding worker (e.g. DSH) so it can fix/replay the tool against the real verified path — see `notes/tool-verification-progress.md` for the in-repo workflow and the Mirror 2026-12-19 example.
+
+Caveats:
+- The observer lives in-page, so navigating the tab away wipes it — reinstall after navigation.
+- The trace is best-effort DOM observation, not a screen recording — review it before acting on it.
+- This is a dev-capture tool, not a production feature — it is not part of the MCP server and not exercised by any tool.
+
 ## Environment variables
 
 | Variable | Required | Purpose |
 |---|---|---|
 | `ONSHAPE_AUTOMATION_TAB` | no | Explicit tab id to drive. If unset, the first `cad.onshape.com` tab is used. |
-| `ONSHAPE_USER_ID` | yes for the 7 direct v14 tools (`list_documents`, `get_document`, `list_workspaces`, `find_part_studios`, `get_unit_info`, `create_document`, `create_part_studio`) and for the 8 shortcut-resolution fallback tools | Your Onshape user id (24-char lowercase, `[a-z0-9]{24}`). Falls back to DOM resolution (`document.title`) for `list_documents`; fails with a clear error if neither works. |
+| `ONSHAPE_USER_ID` | yes for the 6 direct v14 tools (`list_documents`, `get_document`, `list_workspaces`, `find_part_studios`, `get_unit_info`, `create_document`) and for the 8 shortcut-resolution fallback tools | Your Onshape user id (24-char lowercase, `[a-z0-9]{24}`). Falls back to DOM resolution (`document.title`) for `list_documents`; raises a clear error if neither works. |
 | `ONSHAPE_MCP_HOST` | no | HTTP bind host (default `127.0.0.1`). |
 | `ONSHAPE_MCP_PORT` | no | HTTP bind port (default `8471`). |
 | `ONSHAPE_MCP_TOKEN` | no | If set, require `Authorization: Bearer <token>` on non-GET requests. |
@@ -103,7 +128,7 @@ Heads-up about the CDP tab scan: the default tab lookup matches the first page w
 
 **This is not a drop-in, production-ready replacement for the public API.** Each tool drives a live application via DOM/CDP keystrokes and clicks, so:
 
-- **UI-driven flows can break.** Tools rely on live-DOM control discovery and never hardcode selectors. If Onshape renames a control, a tool fails with `not_supported` rather than silently misbehaving — that is the intended behavior.
+- **UI-driven flows can break.** Tools rely on live-DOM control discovery and never hardcode selectors. If Onshape renames a control, a tool raises `not_supported` rather than silently misbehaving — that is the intended behavior.
 - **Coordinates are viewport-relative.** Sketch tools take viewport pixel coordinates (`take_screenshot` first to inspect). Tools are best-effort and unverified live.
 - **Unverifiable steps raise errors.** Any step that can't be verified — locating a control, committing a feature, detecting a new feature in the tree — throws `not_supported` with a reason instead of claiming success.
 - **Shallow DOM surface.** Tools read whatever the app exposes in the DOM (the feature tree, the Parts list, document structure). 3D geometry detection (bounding box, body details) is best-effort and may be incomplete; `get_bounding_box` / `get_body_details` are DOM-only and labeled as such.

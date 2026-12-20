@@ -46,7 +46,9 @@ logged-in Chrome tab (dd-chrome or any Playwright chromium with --remote-debuggi
 | get_document | v6 GET /documents/{id} | v14 GET /api/v14/documents/{id} — wired (idle doc page calls it) |
 | list_workspaces | v6 /documents/d/.../workspaces | v14: createIfNecessary POST exists; GET unknown (capture in phase 2/3) |
 | get_unit_info | v6 unitinfo | v14 unknown — capture in phase 3 |
-| find_part_studios / create_part_studio / create_document | v9 / v6 | v14 unknown (capture in phase 3/4) |
+| find_part_studios | v9 GET elements | v14 GET /api/v14/documents/d/{docId}/w/{wid}/elements — proven |
+| create_part_studio | v9 | NOT via v14 (element creation 405) — UI-driven flow (bottom-left + button → Create Part Studio) — verified |
+| create_document | v6 | v14 POST /api/v14/documents — proven (2026-12-20) |
 | sketches, features, patterns, revolve, sketch-ops | v9 | v14 unknown (capture in phase 4) — MUTATIONS |
 | eval_featurescript | v8 | public API (unchanged) — no v14 endpoint found in idle view |
 | get_body_details, get_features, get_bounding_box | v9 | v14 unknown (capture in phase 4) — may keep public API |

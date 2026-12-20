@@ -7,6 +7,8 @@ import { makeScreenshotTools } from './tools/screenshot';
 import { makeSketchTools } from './tools/sketch';
 import { makeSheetMetalTools } from './tools/sheetmetal';
 import { makeBodyTools } from './tools/body';
+import { makeNavigationTools } from './tools/navigation';
+import { makeSessionTools } from './tools/session';
 import { schedule } from './rateLimiter';
 import * as shim from './shim';
 import type { ToolSpec, ContentBlock } from './toolTypes';
@@ -45,6 +47,8 @@ export function buildTools(): ToolContext {
     ...makeSketchTools(shim, schedule),
     ...makeSheetMetalTools(shim, schedule),
     ...makeBodyTools(shim, schedule),
+    ...makeNavigationTools(shim, schedule),
+    ...makeSessionTools(shim, schedule),
     ...makeStubTools(),
   ];
   const toolMap = new Map(tools.map((t) => [t.name, t]));

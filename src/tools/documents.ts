@@ -1,29 +1,9 @@
 import { OnshapeError } from '../errors';
 import { asNumber, asString } from '../validate';
-import type { Shim } from '../shim';
+import { resolveUserId } from '../userId';
+import * as shim from '../shim';
 import type { ScheduleFn } from '../rateLimiter';
 import type { ToolSpec } from '../toolTypes';
-
-async function resolveUserId(shim: Shim): Promise<string> {
-  const envId = process.env.ONSHAPE_USER_ID;
-  if (envId) return envId;
-  const info = await shim.evaluate<{ title: string; matches: string[] }>(`(() => {
-    const title = document.title || '';
-    const text = (document.body && document.body.innerText) || '';
-    const found = [];
-    for (const m of title.match(/[a-z0-9]{24}/g) || []) found.push(m);
-    for (const m of text.match(/[a-z0-9]{24}/g) || []) found.push(m);
-    return { title, matches: [...new Set(found)] };
-  })()`);
-  const uid = info?.matches?.[0];
-  if (uid) return uid;
-  throw new OnshapeError(
-    'validation',
-    `ONSHAPE_USER_ID is not set and no 24-char id was found on the profile page (document.title: ${info?.title ?? '?'})`,
-    undefined,
-    'Set ONSHAPE_USER_ID to your Onshape user id (from the documents page URL or account menu) and retry.',
-  );
-}
 
 function parseItems(body: string): Array<Record<string, any>> {
   let data: any;
@@ -71,7 +51,7 @@ function formatDocument(d: Record<string, any>): string {
  * the only observed write-path is the same one the app uses (observed in the
  * redactor/bill-drone projects): a JSON POST with the XSRF-TOKEN cookie sent as
  * the x-xsrf-token header, Content-Type: application/json, credentials: same-origin.
- * We send the observed body shape { name, ... } and fail honestly if the
+ * We send the observed body shape { name, ... } and stop if the
  * endpoint does not accept it — never retry blindly (a 2xx may have created
  * the document, so a blind re-POST would create a duplicate).
  */
@@ -97,46 +77,11 @@ function buildCreateExpression(bodyJson: string): string {
   })()`;
 }
 
-/**
- * Build the in-page fetch expression for the v14 create-part-studio POST.
- *
- * The v14 element-creation route is app-internal and NOT publicly documented:
- * the only observed write paths are POST /api/v14/documents (create_document)
- * and POST .../workspaces/{id}/createIfNecessary (workspace ensure); no
- * element-creation write path was ever observed. We attempt the obvious REST
- * route (POST .../documents/{documentId}/elements) with the observed body
- * shape { name, elementType: 'PARTSTUDIO', ... } and fail honestly if the
- * route does not accept it — never retry blindly (a 2xx may have created
- * the element, so a blind re-POST would create a duplicate).
- */
-function buildCreatePartStudioExpression(documentId: string, bodyJson: string): string {
-  const path = `/api/v14/documents/${encodeURIComponent(documentId)}/elements`;
-  return `(async () => {
-    try {
-      const cookie = document.cookie.split('; ').find((c) => c.startsWith('XSRF-TOKEN='));
-      const xsrf = cookie ? decodeURIComponent(cookie.slice('XSRF-TOKEN='.length)) : null;
-      if (!xsrf) return { status: 0, error: 'XSRF-TOKEN cookie not found — session may have expired' };
-      const res = await fetch(${JSON.stringify(path)}, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-XSRF-TOKEN': xsrf },
-        body: ${JSON.stringify(bodyJson)},
-      });
-      const raw = await res.text();
-      let parsed = null;
-      try { parsed = JSON.parse(raw); } catch { /* not JSON */ }
-      return { status: res.status, ok: res.ok, raw: raw.slice(0, 600), parsed };
-    } catch (e) {
-      return { status: 0, error: String((e && e.message) || e) };
-    }
-  })()`;
-}
-
-export function makeDocumentsTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] {
+export function makeDocumentsTools(shimAny: typeof shim, schedule: ScheduleFn): ToolSpec[] {
   return [
     {
       name: 'list_documents',
-      description: 'List Onshape documents for the authenticated user (via the app session, browser-driven). Returns name | modifiedAt | public | permission | defaultElementId.',
+      description: 'List Onshape documents for the authenticated user (via the app session, browser-driven). Returns name | id | modifiedAt | public | permission | defaultElementId.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -145,42 +90,50 @@ export function makeDocumentsTools(shim: Shim, schedule: ScheduleFn): ToolSpec[]
       },
       handler: async (args) => {
         const limit = args.limit != null ? asNumber(args.limit, 'limit', { positive: true, max: 50 }) : 50;
-        const uid = await resolveUserId(shim);
+        const uid = await resolveUserId(shimAny);
         return schedule(async () => {
-          const res = await shim.v14(`/api/v14/globaltreenodes/resourceuserowner/${encodeURIComponent(uid)}?getPathToRoot=true&objectTypes=1&limit=${limit}&sortColumn=modifiedAt&sortOrder=desc&offset=0`);
+          const res = await shimAny.v14(`/api/v14/globaltreenodes/resourceuserowner/${encodeURIComponent(uid)}?getPathToRoot=true&objectTypes=1&limit=${limit}&sortColumn=modifiedAt&sortOrder=desc&offset=0`);
           const docs = parseItems(res.body).slice(0, limit);
-          const lines = docs.map((d) => `${first(d, 'name', 'documentName') ?? '?'} | ${first(d, 'modifiedAt') ?? '?'} | ${first(d, 'isPublic') !== undefined ? first(d, 'isPublic') : first(d, 'public') !== undefined ? first(d, 'public') : '?'} | ${first(d, 'permission', 'permissions', 'accessLevel') ?? '-'} | ${first(d, 'defaultElementId') ?? '-'}`);
+          const lines = docs.map((d) => `${first(d, 'name', 'documentName') ?? '?'} | ${first(d, 'id') ?? '-'} | ${first(d, 'modifiedAt') ?? '?'} | ${first(d, 'isPublic') !== undefined ? first(d, 'isPublic') : first(d, 'public') !== undefined ? first(d, 'public') : '?'} | ${first(d, 'permission', 'permissions', 'accessLevel') ?? '-'} | ${first(d, 'defaultElementId') ?? '-'}`);
           return `Documents (${lines.length}):\n` + lines.join('\n');
         }, { kind: 'read' });
       },
     },
     {
       name: 'create_document',
-      description: "Create a new document in the user's Onshape account (via the app session, browser-driven, v14 API). SIDE EFFECT: this creates a real document in the user's account — run with care. The v14 create-document endpoint is app-internal and undocumented, so failures are reported honestly; a successful response is not claimed unless a name/id could be verified back out of it.",
+      description: "Create a new document in the user's Onshape account (via the app session, browser-driven, v14 API). SIDE EFFECT: this creates a real document in the user's account — run with care. Documents are created PUBLIC by default (matching the app's create flow: POST /api/v14/documents body { name, isPublic: true, ownerId, ownerType: 0 }). Pass `public: false` to create a private document instead. The endpoint is app-internal and undocumented, so errors are reported; a 2xx response is not claimed as proof of creation unless a name/id can be verified back out of it.",
       inputSchema: {
         type: 'object',
         properties: {
           title: { type: 'string', description: 'Name of the new document to create (required, non-empty).' },
-          description: { type: 'string', description: 'Optional description sent to the create-document request body.' },
+          public: { type: 'boolean', description: 'Whether the document should be public/visible across the account (default true — public). Private when false.' },
+          description: { type: 'string', description: 'Deprecated: the app create flow does not send a description — this is accepted but ignored.' },
         },
         required: ['title'],
       },
       handler: async (args) => {
         const title = typeof args.title === 'string' ? args.title.trim() : '';
         if (!title) throw new OnshapeError('validation', 'title must be a non-empty string');
-        let description: string | undefined;
-        if (args.description != null) {
-          if (typeof args.description !== 'string') throw new OnshapeError('validation', 'description must be a string');
-          const d = args.description.trim();
-          if (d) description = d;
-        }
-        const body: Record<string, string> = { name: title };
-        if (description) body.description = description;
+        const rawPublic = args.public;
+        let isPublic: boolean;
+        if (rawPublic === undefined || rawPublic === null) isPublic = true;
+        else if (rawPublic === true || rawPublic === 'true' || rawPublic === 'yes') isPublic = true;
+        else if (rawPublic === false || rawPublic === 'false' || rawPublic === 'no') isPublic = false;
+        else throw new OnshapeError('validation', 'public must be a boolean (true = public, false = private)');
+        const uid = await resolveUserId(shimAny);
+        const body: Record<string, unknown> = { name: title, isPublic, ownerId: uid, ownerType: 0 };
         return schedule(async () => {
-          const res = await shim.evaluate<{ status: number; ok?: boolean; error?: string; raw?: string; parsed?: any }>(buildCreateExpression(JSON.stringify(body)), 60_000);
+          const res = await shimAny.evaluate<{ status: number; ok?: boolean; error?: string; raw?: string; parsed?: any }>(buildCreateExpression(JSON.stringify(body)), 60_000);
           if (!res) throw new OnshapeError('api', 'create_document: in-page fetch did not complete', undefined, 'Check that the dd-chrome tab is logged in to cad.onshape.com.');
-          if (res.status === 0) throw new OnshapeError('api', `create_document: in-page fetch failed: ${res.error ?? 'unknown error'}`, undefined, 'Check that the dd-chrome tab is logged in to cad.onshape.com.');
-          if (!res.ok) throw new OnshapeError('api', `create_document: POST /api/v14/documents returned HTTP ${res.status}: ${(res.raw ?? '').slice(0, 300)}`, undefined, 'The v14 create-document endpoint is app-internal and may need a different request shape. Do NOT blindly retry — a 2xx response may still have created the document; verify with list_documents first.');
+          if (res.status === 0) throw new OnshapeError('api', `create_document: in-page fetch did not complete: ${res.error ?? 'unknown error'}`, undefined, 'Check that the dd-chrome tab is logged in to cad.onshape.com.');
+          if (!res.ok) {
+            const raw = (res.raw ?? '').slice(0, 300);
+            // Free-account restriction: private documents are not allowed.
+            if (res.status === 409 || /free accounts only allow/i.test(raw)) {
+              throw new OnshapeError('validation', `create_document: private documents are not allowed on this account (HTTP ${res.status}: ${raw}).`, undefined, 'Free accounts only allow public documents. Retry with the default (public). Nothing was created — verify with list_documents, then pass public: true.');
+            }
+            throw new OnshapeError('api', `create_document: POST /api/v14/documents returned HTTP ${res.status}: ${raw}`, undefined, 'The v14 create-document endpoint is app-internal and may need a different request shape. Do NOT blindly retry — a 2xx response may still have created the document; verify with list_documents first.');
+          }
           const p = res.parsed;
           const doc = p && typeof p === 'object' ? (p.document ?? p) : ({} as Record<string, any>);
           const name = first(doc, 'name', 'documentName') ?? first(p ?? {}, 'name', 'documentName');
@@ -191,54 +144,100 @@ export function makeDocumentsTools(shim: Shim, schedule: ScheduleFn): ToolSpec[]
           const lines = ['Document created (v14 POST /api/v14/documents, browser-driven):'];
           lines.push(`name: ${name ?? '(not returned by the v14 response)'}`);
           lines.push(`id: ${id ?? '(not returned by the v14 response)'}`);
-          if (description) lines.push(`description: ${description}`);
+          lines.push(`visibility: ${isPublic ? 'public' : 'private'}`);
           return lines.join('\n');
         }, { kind: 'write' });
       },
     },
     {
       name: 'create_part_studio',
-      description: "Create a new Part Studio in an existing document (via the app session, browser-driven, v14 API). SIDE EFFECT: this creates a real Part Studio in the user's document — run with care and never auto-invoke. The v14 element-creation route is app-internal and NOT publicly documented; failures are reported honestly, and a successful response is not claimed unless an id/name could be verified back out of it.",
+      description: "Create a new Part Studio in the CURRENT document, UI-driven: click the bottom-left + button → choose \"Create Part Studio\". The UI auto-names the studio (\"Part Studio N\") — it does NOT prompt for a name. SIDE EFFECT: creates a real Part Studio in the user's document. Never auto-invoke.",
       inputSchema: {
         type: 'object',
         properties: {
-          documentId: { type: 'string', description: 'Id of the existing document to create the Part Studio in (required).' },
-          name: { type: 'string', description: 'Name of the new Part Studio (required, non-empty).' },
-          description: { type: 'string', description: 'Optional description sent to the create-part-studio request body.' },
+          documentId: { type: 'string', description: 'Id of the document that is currently open in the tab (required — the new studio is created in the open document; verified against the tab URL).' },
         },
-        required: ['documentId', 'name'],
+        required: ['documentId'],
       },
       handler: async (args) => {
         const documentId = typeof args.documentId === 'string' ? args.documentId.trim() : '';
         if (!documentId) throw new OnshapeError('validation', 'documentId must be a non-empty string');
-        const name = typeof args.name === 'string' ? args.name.trim() : '';
-        if (!name) throw new OnshapeError('validation', 'name must be a non-empty string');
-        let description: string | undefined;
-        if (args.description != null) {
-          if (typeof args.description !== 'string') throw new OnshapeError('validation', 'description must be a string');
-          const d = args.description.trim();
-          if (d) description = d;
-        }
-        const body: Record<string, string> = { name, elementType: 'PARTSTUDIO' };
-        if (description) body.description = description;
         return schedule(async () => {
-          const res = await shim.evaluate<{ status: number; ok?: boolean; error?: string; raw?: string; parsed?: any }>(buildCreatePartStudioExpression(documentId, JSON.stringify(body)), 60_000);
-          if (!res) throw new OnshapeError('api', 'create_part_studio: in-page fetch did not complete', undefined, 'Check that the dd-chrome tab is logged in to cad.onshape.com.');
-          if (res.status === 0) throw new OnshapeError('api', `create_part_studio: in-page fetch failed: ${res.error ?? 'unknown error'}`, undefined, 'Check that the dd-chrome tab is logged in to cad.onshape.com.');
-          if (!res.ok) throw new OnshapeError('not_supported', `create_part_studio: POST /api/v14/documents/{documentId}/elements returned HTTP ${res.status}: ${(res.raw ?? '').slice(0, 300)}`, undefined, 'The v14 element-creation route is app-internal and NOT publicly documented — no verified write path for creating Part Studios was ever observed (only GET .../elements and POST /api/v14/documents, .../createIfNecessary). Do NOT blindly retry — a 2xx response may still have created the element; verify with find_part_studios first.');
-          const p = res.parsed;
-          const el = p && typeof p === 'object' ? (p.element ?? p.partStudio ?? p) : ({} as Record<string, any>);
-          const elName = first(el, 'name', 'elementName', 'partStudioName') ?? first(p ?? {}, 'name', 'elementName', 'partStudioName');
-          const elId = first(el, 'id', 'elementId') ?? first(p ?? {}, 'id', 'elementId');
-          if (!elId && !elName) {
-            throw new OnshapeError('api', `create_part_studio: POST /api/v14/documents/{documentId}/elements returned HTTP ${res.status} but the response could not be parsed to verify the new Part Studio's name/id — raw: ${(res.raw ?? '').slice(0, 300)}`, undefined, 'The Part Studio may have been created; verify with find_part_studios before retrying. Do not retry blindly — a second POST may create a duplicate.');
+          // 1. Verify the tab is showing the requested document
+          const before = await shimAny.evaluate<{ url: string; title: string } | null>(
+            `(() => ({ url: location.href, title: document.title }))()`, 30_000,
+          );
+          const urlMatch = before?.url?.match(/\/documents\/([^/]+)\/w\/([^/]+)\/e\/([^/?#]+)/);
+          if (!urlMatch) throw new OnshapeError('api', 'Could not read the open document from the tab URL — is the dd-chrome tab on cad.onshape.com with a document open?', undefined, 'Open the target document in the tab, then retry.');
+          if (urlMatch[1] !== documentId) {
+            throw new OnshapeError('validation', `documentId "${documentId}" does not match the open document (tab URL is for "${urlMatch[1]}") — open the requested document first.`, undefined, 'Open the requested document in the tab, then retry.');
           }
-          const lines = ['Part Studio created (v14 POST /api/v14/documents/{documentId}/elements, browser-driven):'];
-          lines.push(`name: ${elName ?? '(not returned by the v14 response)'}`);
-          lines.push(`id: ${elId ?? '(not returned by the v14 response)'}`);
-          lines.push(`documentId: ${documentId}`);
-          if (description) lines.push(`description: ${description}`);
-          return lines.join('\n');
+          const beforeElementId = urlMatch[3];
+
+          // 2. Resolve and click the bottom-left + button
+          const plusBtn = await shimAny.evaluate<{ x: number; y: number } | null>(
+            `(() => {
+              const use = document.querySelector('use[href="#svg-icon-plus-button"]');
+              if (!use) return null;
+              const host = use.closest('button, [role="button"], .os-tab-button, svg');
+              const el = host || use;
+              const r = el.getBoundingClientRect();
+              if (r.width < 1 || r.height < 1) return null;
+              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+            })()`,
+            30_000,
+          );
+          if (!plusBtn || !plusBtn.x || !plusBtn.y) {
+            throw new OnshapeError('not_supported', 'Could not locate the bottom-left + button (use[href="#svg-icon-plus-button"]) — the tab bar layout may have changed.', undefined, 'Take a screenshot, find the + button, and update the selector in create_part_studio.');
+          }
+          await shimAny.clickAt(plusBtn.x, plusBtn.y);
+
+          // 3. Find and click the "Create Part Studio" menu item (allow retry while the menu opens)
+          let menuItem: { x: number; y: number } | null | undefined = null;
+          for (let i = 0; i < 12; i++) {
+            await new Promise((r) => setTimeout(r, 500));
+            menuItem = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => {
+                const items = [...document.querySelectorAll('.dropdown-item, [role="menuitem"]')];
+                for (const el of items) {
+                  const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+                  if (/^create part studio$/i.test(t)) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 5 || r.height < 5) return null;
+                    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+                  }
+                }
+                return null;
+              })()`,
+              15_000,
+            );
+            if (menuItem && menuItem.x) break;
+          }
+          if (!menuItem || !menuItem.x || !menuItem.y) {
+            throw new OnshapeError('not_supported', 'The + menu opened but "Create Part Studio" was not found — the menu/item name may have changed. The menu may still be open; dismiss it (click the canvas or press Escape) before retrying.', undefined, 'Take a screenshot with the menu open, find the item, and update the selector in create_part_studio.');
+          }
+          await shimAny.clickAt(menuItem.x, menuItem.y);
+
+          // 4. Wait for the tab URL to switch to a NEW element id (the new studio becomes active)
+          for (let i = 0; i < 60; i++) {
+            await new Promise((r) => setTimeout(r, 500));
+            const r = await shimAny.evaluate<{ url: string; title: string } | null>(
+              `(() => ({ url: location.href, title: document.title }))()`,
+              15_000,
+            );
+            if (!r?.url) continue;
+            const m = r.url.match(/\/documents\/([^/]+)\/w\/([^/]+)\/e\/([^/?#]+)/);
+            if (m && m[3] !== beforeElementId) {
+              const newName = (r.title || '').split('|').pop()?.trim() || undefined;
+              const lines = ['Part Studio created (UI automation flow):'];
+              lines.push(`documentId: ${documentId}`);
+              lines.push(`name: ${newName ?? '(not returned by the tab title)'}`);
+              lines.push(`id: ${m[3]}`);
+              lines.push(`active: yes (tab URL switched to the new element)`);
+              return lines.join('\n');
+            }
+          }
+          throw new OnshapeError('not_supported', 'Clicked "Create Part Studio" but the tab URL never switched to a new element — the studio may not have been created. Verify with find_part_studios before retrying; do NOT retry blindly (a duplicate may already exist).', undefined, 'Take a screenshot, confirm the + flow opened, and inspect find_part_studios output.');
         }, { kind: 'write' });
       },
     },
@@ -253,7 +252,7 @@ export function makeDocumentsTools(shim: Shim, schedule: ScheduleFn): ToolSpec[]
       handler: async (args) => {
         const documentId = asString(args.documentId, 'documentId');
         return schedule(async () => {
-          const res = await shim.v14(`/api/v14/documents/${encodeURIComponent(documentId)}`);
+          const res = await shimAny.v14(`/api/v14/documents/${encodeURIComponent(documentId)}`);
           let meta: Record<string, any>;
           try {
             const parsed = JSON.parse(res.body);

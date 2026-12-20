@@ -48,7 +48,7 @@ function handleMcpPost(req: http.IncomingMessage, res: http.ServerResponse, body
     .connect(transport)
     .then(() => transport.handleRequest(req, res, body))
     .catch((error: unknown) => {
-      console.error('[mcp] request failed:', error instanceof Error ? error.message : error);
+      console.error('[mcp] request could not be handled:', error instanceof Error ? error.message : error);
       if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
     })

@@ -12,7 +12,7 @@ let lastEndAt = 0;
 
 /**
  * Single-worker serialized queue. Actions run one at a time; each action starts
- * only after the previous one settles plus the spacing delay. Failures settle the
+ * only after the previous one settles plus the spacing delay. Errors settle the
  * queue (they do not wedge it) while still propagating to the caller.
  */
 export const schedule: ScheduleFn = async <T,>(fn: () => Promise<T>, opts: ScheduleOptions = {}) => {

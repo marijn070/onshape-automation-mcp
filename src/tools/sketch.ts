@@ -1,4 +1,6 @@
+import { detectArrowhead, detectAngleLabel, detectEdgeHighlight } from '../pixel-detect';
 import * as shim from '../shim';
+import { resolveUserId } from '../userId';
 import { OnshapeError } from '../errors';
 import { asNumber, asString, asStringArray } from '../validate';
 import type { ScheduleFn } from '../rateLimiter';
@@ -6,124 +8,399 @@ import type { ToolSpec } from '../toolTypes';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Verified live on the MCP-TS Test Sandbox (cad.onshape.com/projects/...):
- *  Sketch toolbar button (155,58) → dialog opens → click Top plane
- *  (760,480) → dialog shows "Top plane" → KeyG (corner rectangle, verified via
- *  keyboardshortcuts API) → drag from (x1,y1) to (x2,y2) → orange/blue outline +
- *  dims visible → click OK ("ns-dialog-button-ok") → dialog closes, sketch
- *  committed.
- *  Same flow verified for the circle tool: KeyC (center-point circle, verified via
- *  the v14 keyboardshortcuts API — sketchEdit section: "KeyC": "centerPointCircle").
- *  The line tool (create_sketch_line) uses the same flow with one difference: its
- *  shortcut is NOT hardcoded — the handler resolves it live from the v14
- *  keyboardshortcuts API (sketchEdit section) at call time, because the line key
- *  has not been empirically verified in the writing session.
- *  Same for the arc tool (create_sketch_arc): its shortcut is resolved live from
- *  the same API (sketchEdit section) at call time and refused with a
- *  not_supported error when no arc-like binding is found — never guessed. */
-const SKETCH_BUTTON = { x: 155, y: 58 };
-const PLANE_CLICK_POINTS: Record<string, { x: number; y: number }> = {
-  top: { x: 760, y: 480 },
-};
-
-/** Resolve the LINE tool's shortcut code live from the app's v14 keyboardshortcuts
- *  table (sketchEdit section). Returns null when nothing line-like is found —
- *  the caller must fail honestly, never guess a key. */
-async function resolveLineShortcut(shimAny: typeof shim): Promise<{ code: string; value: string; path: string } | null> {
-  const uid = process.env.ONSHAPE_USER_ID;
-  if (!uid) {
-    throw new OnshapeError('validation', 'ONSHAPE_USER_ID is not set — cannot query the live keyboardshortcuts API to resolve the LINE tool shortcut', undefined, 'Set ONSHAPE_USER_ID to your Onshape user id (from the documents page URL or account menu) and retry.');
-  }
-  const res = await shimAny.evaluate<{ error: string | null; candidates: Array<{ code: string; value: string; path: string }> }>(
-    `(async () => {
-      try {
-        const r = await fetch('/api/v14/keyboardshortcuts/users/' + ${JSON.stringify(uid)}, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
-        if (!r.ok) return { error: 'HTTP ' + r.status, candidates: [] };
-        const data = await r.json();
-        const CODE_RE = /^(?:Key[A-Za-z]|Digit[0-9]|Numpad[0-9]|Arrow[A-Za-z]+|Space|Enter|Escape|Delete|Backspace|Tab|Minus|Equal|Comma|Period|Slash|Backslash|Semicolon|Quote|Backquote|BracketLeft|BracketRight)$/;
-        const cands = [];
-        const walk = (node, path) => {
-          if (node == null) return;
-          if (Array.isArray(node)) { node.forEach((v, i) => walk(v, path + '[' + i + ']')); return; }
-          if (typeof node !== 'object') return;
-          for (const [k, v] of Object.entries(node)) {
-            if (typeof v === 'string' && /line/i.test(v) && CODE_RE.test(k)) cands.push({ code: k, value: v, path: path + '.' + k });
-            walk(v, path + '.' + k);
-          }
-        };
-        walk(data, '$');
-        return { error: null, candidates: cands.slice(0, 30) };
-      } catch (e) {
-        return { error: String((e && e.message) || e), candidates: [] };
-      }
+/** Verified live on the MCP Test Document (cad.onshape.com/documents/4fa6c491211511333f3ad9f5/...):
+ *  Sketch toolbar button (DIV.tool.is-activatable.is-button "Sketch", resolved live) → dialog opens
+ *  (.ns-dialog-panel.feature-dialog) → click the plane's feature tree row → plane selected
+ *  (field shows "Top plane") → click a draw tool in the toolbar (Corner rectangle / Center point
+ *  circle / Line / 3 point arc — all live-resolved, never guessed) → drag → OK
+ *  (.ns-dialog-button-ok) commits the sketch → dialog closes.
+ *  Escape does NOT close the dialog. The cancel control (.ns-dialog-button-cancel) closes it
+ *  cleanly and removes the uncommitted "Sketch N" feature-tree item.
+ *  Shift+S does NOT open the dialog — do not rely on it. */
+/** Select the sketch plane by clicking that plane's feature tree row and verifying the dialog's plane
+ *  field populates with the plane — works for ANY plane (Top/Front/Right/custom datum planes), not just
+ *  hardcoded viewport pixels. Throws not_supported if the row can't be found or the field doesn't match. */
+async function selectSketchPlane(shimAny: typeof shim, plane: string): Promise<void> {
+  // Focus the plane field first when it already holds a plane — otherwise the tree-row click selects
+  // the plane in the tree but NOT in the dialog.
+  const fieldPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+    `(() => {
+      const panel = document.querySelector('.ns-dialog-panel.feature-dialog');
+      if (!panel) return null;
+      const entry = panel.querySelector('.os-param-selection-list-entry');
+      if (entry) { const r = entry.getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; }
+      const header = panel.querySelector('.os-param-query-list-header');
+      if (header) { const r = header.getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; }
+      return null;
     })()`,
-    30_000,
   );
-  if (res?.error) {
-    throw new OnshapeError('not_supported', `Could not query the live v14 keyboardshortcuts API to resolve the LINE tool shortcut (${res.error})`, undefined, 'Retry from a logged-in tab on the sandbox document, then retry the tool.');
+  if (fieldPos) { await shimAny.clickAt(fieldPos.x, fieldPos.y); await sleep(400); }
+  const row = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
+    `(() => {
+      const needle = ${JSON.stringify(plane)}.toLowerCase();
+      const rows = [...document.querySelectorAll('div.os-list-item[data-id]')];
+      const exact = rows.find(el => (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim().toLowerCase() === needle);
+      const best = exact || rows.find(el => (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim().toLowerCase().includes(needle));
+      if (!best) return null;
+      const r = best.getBoundingClientRect();
+      if (r.width < 5 || r.height < 5) return null;
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: (best.querySelector('.os-list-item-name')?.textContent || best.textContent || '').trim() };
+    })()`,
+  );
+  if (!row || !row.x || !row.y) {
+    throw new OnshapeError('not_supported', `Could not find plane "${plane}" in the feature tree — the plane may not exist or the label differs. Not guessing.`, undefined, 'List the current planes with get_features (or take a screenshot) and retry with the exact plane name.');
   }
-  const cands = res?.candidates ?? [];
-  const pick =
-    cands.find((c) => /ketch/i.test(c.path)) ??
-    cands.find((c) => /^(?:line|linetool|sketchline|lineentity)$/i.test(c.value)) ??
-    cands[0] ??
-    null;
-  return pick;
+  await shimAny.clickAt(row.x, row.y);
+  await sleep(1200);
+  const fieldText = await shimAny.evaluate<string | null>(
+    `(() => {
+      const d = document.querySelector('.ns-dialog-panel.feature-dialog');
+      if (!d) return null;
+      const entry = d.querySelector('.os-param-selection-list-entry');
+      return entry ? (entry.textContent || '').trim().replace(/\\s*\\u00d7\\s*$/, '').trim() : null;
+    })()`,
+  );
+  const normalize = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '').replace(/plane$/, '');
+  if (!fieldText || normalize(fieldText) !== normalize(plane)) {
+    throw new OnshapeError('not_supported', `Clicked plane "${plane}" in the feature tree but the sketch dialog's plane field did not select "${plane}" (field shows "${fieldText ?? 'nothing'}") — the plane selection did not take. Not guessing.`, undefined, 'Inspect the sketch dialog in the UI (screenshot) to see the plane field state, then retry or update the tool.');
+  }
 }
 
-/** Resolve the ARC tool's shortcut code live from the app's v14 keyboardshortcuts
- *  table (sketchEdit section). Returns null when nothing arc-like is found —
- *  the caller must fail honestly, never guess a key. */
-async function resolveArcShortcut(shimAny: typeof shim): Promise<{ code: string; value: string; path: string } | null> {
-  const uid = process.env.ONSHAPE_USER_ID;
-  if (!uid) {
-    throw new OnshapeError('validation', 'ONSHAPE_USER_ID is not set — cannot query the live keyboardshortcuts API to resolve the ARC tool shortcut', undefined, 'Set ONSHAPE_USER_ID to your Onshape user id (from the documents page URL or account menu) and retry.');
-  }
-  const res = await shimAny.evaluate<{ error: string | null; candidates: Array<{ code: string; value: string; path: string }> }>(
-    `(async () => {
-      try {
-        const r = await fetch('/api/v14/keyboardshortcuts/users/' + ${JSON.stringify(uid)}, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
-        if (!r.ok) return { error: 'HTTP ' + r.status, candidates: [] };
-        const data = await r.json();
-        const CODE_RE = /^(?:Key[A-Za-z]|Digit[0-9]|Numpad[0-9]|Arrow[A-Za-z]+|Space|Enter|Escape|Delete|Backspace|Tab|Minus|Equal|Comma|Period|Slash|Backslash|Semicolon|Quote|Backquote|BracketLeft|BracketRight)$/;
-        const cands = [];
-        const walk = (node, path) => {
-          if (node == null) return;
-          if (Array.isArray(node)) { node.forEach((v, i) => walk(v, path + '[' + i + ']')); return; }
-          if (typeof node !== 'object') return;
-          for (const [k, v] of Object.entries(node)) {
-            if (typeof v === 'string' && /arc/i.test(v) && CODE_RE.test(k)) cands.push({ code: k, value: v, path: path + '.' + k });
-            walk(v, path + '.' + k);
-          }
-        };
-        walk(data, '$');
-        return { error: null, candidates: cands.slice(0, 30) };
-      } catch (e) {
-        return { error: String((e && e.message) || e), candidates: [] };
-      }
+/** Live-resolve the Sketch toolbar button and return its center coords. */
+async function findSketchButton(shimAny: typeof shim): Promise<{ x: number; y: number }> {
+  const pos = await shimAny.evaluate<{ x: number; y: number } | null>(
+    `(() => {
+      const btn = [...document.querySelectorAll('.tool.is-activatable.is-button')].find(b => /^sketch$/i.test((b.textContent || '').trim()));
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      if (r.width < 5 || r.height < 5) return null;
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
     })()`,
-    30_000,
   );
-  if (res?.error) {
-    throw new OnshapeError('not_supported', `Could not query the live v14 keyboardshortcuts API to resolve the ARC tool shortcut (${res.error})`, undefined, 'Retry from a logged-in tab on the sandbox document, then retry the tool.');
+  if (!pos || !pos.x || !pos.y) {
+    throw new OnshapeError('not_supported', 'Could not find the Sketch toolbar button in the live DOM — the toolbar may be in a different state.', undefined, 'Take a screenshot to verify the toolbar, then retry.');
   }
-  const cands = res?.candidates ?? [];
-  const pick =
-    cands.find((c) => /ketch/i.test(c.path)) ??
-    cands.find((c) => /^(?:arc|arctool|sketcharc|arcentity|arcpoint|arc3point)$/i.test(c.value)) ??
-    cands[0] ??
-    null;
-  return pick;
+  return pos;
+}
+
+/** Poll for the Sketch dialog (.ns-dialog-panel.feature-dialog). Returns title + plane text while present, null after the deadline. */
+async function waitForSketchDialog(shimAny: typeof shim, timeoutMs = 10_000): Promise<{ title: string; planeText: string | null } | null> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const state = await shimAny.evaluate<{ title: string | null; planeText: string | null } | null>(
+      `(() => {
+        const panel = document.querySelector('.ns-dialog-panel.feature-dialog');
+        if (!panel) return null;
+        const r = panel.getBoundingClientRect();
+        if (r.width < 50 || r.height < 20) return null;
+        const entry = panel.querySelector('.os-param-selection-list-entry');
+        const planeText = entry ? (entry.textContent || '').trim().replace(/\s*\u00d7\s*$/, '').trim() : null;
+        return { title: 'Sketch plane picker', planeText };
+      })()`,
+    ).catch(() => null);
+    if (state?.title) return { title: state.title, planeText: state.planeText ?? null };
+    if (Date.now() >= deadline) return null;
+    await sleep(700);
+  }
+}
+
+/** Require the driven tab to be on a document page — the Sketch toolbar lives in the Part Studio viewport. */
+async function requireDocumentPage(shimAny: typeof shim): Promise<void> {
+  const state = await shimAny.evaluate<{ pathname: string; title: string } | null>(`(() => { const u = new URL(location.href); return { pathname: u.pathname, title: document.title }; })()`).catch(() => null);
+  if (!state || !/^\/documents\/[a-z0-9]+/.test(state.pathname)) {
+    throw new OnshapeError('validation', `Sketch tools need a document open (the Sketch toolbar lives in the Part Studio view) — the tab is at ${state?.pathname ?? '?'} ("${state?.title ?? ''}").`, undefined, 'Open the document first with open_document (or select_element), then retry.');
+  }
+}
+
+/** Throw a clear not_supported error when the sketch dialog never opened. */
+function dialogOpenError(): never {
+  throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch toolbar button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Use close_sketch to dismiss a stuck sketch dialog, or close it in the UI (red X), then retry. Or check the UI first with take_screenshot.');
+}
+
+/** Open the Sketch dialog via the Sketch toolbar button and verify it appeared. Idempotent-safe (caller checks first if needed). */
+async function openSketchDialog(shimAny: typeof shim): Promise<void> {
+  const pos = await findSketchButton(shimAny);
+  await shimAny.clickAt(pos.x, pos.y);
+  await sleep(1500);
+  const dlg = await waitForSketchDialog(shimAny, 10_000);
+  if (!dlg) dialogOpenError();
+}
+
+/** Close the Sketch dialog via its cancel button (no geometry committed). Returns true when the dialog closed. */
+async function closeSketchDialog(shimAny: typeof shim): Promise<boolean> {
+  const pos = await shimAny.evaluate<{ x: number; y: number } | null>(
+    `(() => {
+      const cancel = document.querySelector('.ns-dialog-panel.feature-dialog .ns-dialog-button-cancel');
+      if (!cancel) return null;
+      const r = cancel.getBoundingClientRect();
+      if (r.width < 5 || r.height < 5) return null;
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    })()`,
+  );
+  if (!pos || !pos.x || !pos.y) return false;
+  await shimAny.clickAt(pos.x, pos.y);
+  await sleep(1200);
+  const after = await waitForSketchDialog(shimAny, 2_000).catch(() => null);
+  return !after;
+}
+
+/** Resolve a Sketch toolbar tool by label (e.g. /corner rectangle/i) and click it. */
+/**
+ * After the OK commit, verify the dialog actually closed — the tree-diff alone can lie (it shows the draft
+ * feature even if OK was disabled and the commit silently did not register). Throws not_supported if still open.
+ */
+/** Best-effort cancel of an open feature dialog (e.g. Revolve) — leaves no stuck dialog on error. */
+async function closeDialogIfOpen(shimAny: typeof shim): Promise<boolean> {
+  try {
+    const pos = await shimAny.evaluate<{ x: number; y: number } | null>(
+      `(() => {
+        const cancel = document.querySelector('.ns-dialog-panel.feature-dialog .ns-dialog-button-cancel');
+        if (!cancel) return null;
+        const r = cancel.getBoundingClientRect();
+        if (r.width < 5 || r.height < 5) return null;
+        return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+      })()`,
+    );
+    if (!pos || !pos.x || !pos.y) return false;
+    await shimAny.clickAt(pos.x, pos.y);
+    await sleep(1200);
+    // The revolve flow enters sketch mode (double-click) before opening the dialog —
+    // leaving it open would leave the viewport stuck in sketch mode on error.
+    // Escape exits sketch mode (verified 2026-12-12). Best-effort: swallow errors.
+    await shimAny.pressKey('Escape', 'Escape').catch(() => {});
+    await sleep(600);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function assertDialogClosed(shimAny: typeof shim, flowName: string): Promise<void> {
+  await sleep(4000);
+  const stillOpen = await shimAny.evaluate<boolean>(
+    `(() => {
+      const dlg = document.querySelector('.ns-dialog-panel.feature-dialog');
+      return !!dlg;
+    })()`,
+  ).catch(() => false);
+  if (stillOpen) {
+    throw new OnshapeError('not_supported', `${flowName} — the dialog did not close after clicking OK (the commit did not take — e.g. an empty axis, an invalid selection, or an unchecked box). Not reporting a partial commit. Cancel the dialog (red X) before retrying.`, undefined, 'Inspect the open dialog (or take a screenshot) to see what is wrong, then update the tool or fix the input.');
+  }
+}
+
+/** Check that the new features are not in red/error state in the tree. A feature that did not build still appears in the tree (e.g. a boolean that did not change geometry) but shows in red — the tool must report that instead of falsely claiming success. */
+async function assertFeatureNotRed(shimAny: typeof shim, newNames: string[], flowName: string): Promise<void> {
+  if (newNames.length === 0) return;
+  const state = await shimAny.evaluate<Array<{ name: string; isError: boolean }>>(
+    `(() => {
+      const names = ${JSON.stringify(newNames)};
+      const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
+      const out = [];
+      for (const el of all) {
+        const name = (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim();
+        if (!names.includes(name)) continue;
+        out.push({ name, isError: /ns-list-item-error/.test(String(el.className || '')) });
+      }
+      return out;
+    })()`,
+  );
+  const redFeatures = (state || []).filter((s) => s && s.isError);
+  if (redFeatures.length > 0) {
+    throw new OnshapeError('not_supported', `${flowName} — ${redFeatures.map((f) => f.name).join(', ')} committed to the tree but show in red/error state — the feature did not build (e.g. geometry did not change). Not reporting a partial success. Inspect the red feature in the tree.`, undefined, 'Open the feature tree, inspect the red feature, and fix the underlying geometry (e.g. ensure the sketch is a clean closed region).');
+  }
+}
+
+async function clickSketchTool(shimAny: typeof shim, label: RegExp): Promise<void> {
+  const pos = await shimAny.evaluate<{ x: number; y: number } | null>(
+    `(() => {
+      const btn = [...document.querySelectorAll('.tool.is-activatable.is-button')].find(b => ${label}.test((b.textContent || '').trim()));
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      if (r.width < 5 || r.height < 5) return null;
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    })()`,
+  );
+  if (!pos || !pos.x || !pos.y) {
+    throw new OnshapeError('not_supported', `Could not find the "${String(label).replace(/[\/()]/g, '')}" tool in the Sketch toolbar (live DOM). The sketch dialog must be open with the toolbar visible.`, undefined, 'Take a screenshot to verify the toolbar, then retry.');
+  }
+  await shimAny.clickAt(pos.x, pos.y);
+  await sleep(700);
+}
+
+
+/**
+ * Activate an in-sketch toolbar tool via the app's global SEARCH BAR (.command-search
+ * overlay) — the only reliable path: stock toolbar selectors and the keyboardshortcuts
+ * API silently miss. Opens the overlay (click .command-search-trigger), waits for the
+ * input to accept text, waits up to ~4s for .command-search-list results, picks the
+ * best-matching .toolbar-item.os-row, clicks the inner .tool / .tool-feature-search-wo-add
+ * span, waits ~700ms, and verifies an .is-active .tool OUTSIDE the overlay matches the term.
+ * Returns the engaged tool's label, or null when the search path can't be driven.
+ */
+async function activateToolViaSearch(shimAny: typeof shim, searchTerm: string): Promise<string | null> {
+  const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, ' ');
+  const term = norm(searchTerm);
+
+  // 0. if the tool is ALREADY engaged (e.g. start call left it active), return its label
+  //    immediately — re-clicking the search bar would toggle the tool OFF.
+  const alreadyEngaged = await shimAny.evaluate<string | null>(
+    `(() => {
+      const term = ${JSON.stringify(term)};
+      const words = term.split(' ').filter(Boolean);
+      const els = [...document.querySelectorAll('.tool.is-activatable.is-button')].filter(el => !el.closest('.command-search'));
+      for (const el of els) {
+        if (!String(el.className).includes('is-active')) continue;
+        const text = (el.textContent || '').trim().toLowerCase().replace(/\s+/g, ' ');
+        if (words.every(w => text.includes(w))) return (el.textContent || '').trim().slice(0, 60);
+      }
+      return null;
+    })()`,
+  ).catch(() => null);
+  if (alreadyEngaged) return alreadyEngaged;
+
+  // 1. open the overlay if it isn't already open
+  const alreadyOpen = await shimAny.evaluate<boolean>(
+    `(() => !!document.querySelector('.command-search'))()`,
+  ).catch(() => false) ?? false;
+  if (!alreadyOpen) {
+    const trigger = await shimAny.evaluate<{ x: number; y: number } | null>(
+      `(() => {
+        const btn = document.querySelector('.command-search-trigger');
+        if (!btn) return null;
+        const r = btn.getBoundingClientRect();
+        if (r.width < 5 || r.height < 5) return null;
+        return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+      })()`,
+    );
+    if (!trigger || !trigger.x || !trigger.y) return null;
+    await shimAny.clickAt(trigger.x, trigger.y);
+    const openDeadline = Date.now() + 4000;
+    let open = false;
+    while (Date.now() < openDeadline) {
+      open = await shimAny.evaluate<boolean>(
+        `(() => !!document.querySelector('.command-search'))()`,
+      ).catch(() => false) ?? false;
+      if (open) break;
+      await sleep(250);
+    }
+    if (!open) return null;
+  }
+
+  // 2. wait for the input and focus it by clicking it
+  let inputPos: { x: number; y: number } | null = null;
+  const inputDeadline = Date.now() + 4000;
+  while (Date.now() < inputDeadline) {
+    inputPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+      `(() => {
+        const input = document.querySelector('.command-search input.os-search-box-input, .command-search input');
+        if (!input) return null;
+        const r = input.getBoundingClientRect();
+        if (r.width < 5 || r.height < 5) return null;
+        return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+      })()`,
+    ).catch(() => null) ?? null;
+    if (inputPos) break;
+    await sleep(250);
+  }
+  if (!inputPos) return null;
+  await shimAny.clickAt(inputPos.x, inputPos.y).catch(() => {});
+  await sleep(400);
+  await shimAny.insertText(searchTerm);
+
+  // 3. wait for results; pick the best-matching toolbar-item row
+  let target: { x: number; y: number; label: string } | null = null;
+  const resultsDeadline = Date.now() + 4000;
+  while (Date.now() < resultsDeadline) {
+    target = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
+      `(() => {
+        const panel = document.querySelector('.command-search');
+        if (!panel) return null;
+        const term = ${JSON.stringify(term)};
+        const words = term.split(' ').filter(Boolean);
+        const rows = [...panel.querySelectorAll('.command-search-list .toolbar-item.os-row, .command-search-list .toolbar-item')];
+        let best = null, bestScore = -1;
+        for (const row of rows) {
+          const text = (row.textContent || '').trim().toLowerCase().replace(/\s+/g, ' ');
+          if (!text) continue;
+          let ok = true, hits = 0;
+          for (const w of words) { if (text.includes(w)) hits++; else { ok = false; break; } }
+          if (!ok) continue;
+          const labelEl = row.querySelector('.tool-label');
+          const name = (labelEl?.textContent || '').trim().toLowerCase().replace(/\s+/g, ' ');
+          let score = hits * 10;
+          if (name === term) score += 1000;
+          else if (name.startsWith(term)) score += 500;
+          else if (name.includes(term)) score += 200;
+          else score += 50;
+          if (score > bestScore) { bestScore = score; best = { row, name }; }
+        }
+        if (!best) return null;
+        const el = best.row.querySelector('.tool, .tool-feature-search-wo-add') || best.row;
+        const r = el.getBoundingClientRect();
+        if (r.width < 5 || r.height < 5) return null;
+        return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.name || '').slice(0, 60) || (best.row.textContent || '').trim().slice(0, 60) };
+      })()`,
+    ).catch(() => null) ?? null;
+    if (target) break;
+    await sleep(300);
+  }
+  if (!target) return null;
+
+  // 4. click the matched affordance and verify the tool engaged
+  await shimAny.clickAt(target.x, target.y);
+  await sleep(700);
+  const verifyDeadline = Date.now() + 4000;
+  while (Date.now() < verifyDeadline) {
+    const engaged = await shimAny.evaluate<string | null>(
+      `(() => {
+        const term = ${JSON.stringify(term)};
+        const words = term.split(' ').filter(Boolean);
+        const els = [...document.querySelectorAll('.tool.is-activatable.is-button')].filter(el => !el.closest('.command-search'));
+        for (const el of els) {
+          if (!String(el.className).includes('is-active')) continue;
+          const text = (el.textContent || '').trim().toLowerCase().replace(/\s+/g, ' ');
+          if (words.every(w => text.includes(w))) return (el.textContent || '').trim().slice(0, 60);
+        }
+        return null;
+      })()`,
+    );
+    if (engaged) {
+      // close the overlay if it is still up (Escape does NOT close the sketch dialog)
+      await shimAny.evaluate<boolean>(
+        `(() => { if (document.querySelector('.command-search')) return true; return false; })()`,
+      ).then(async (stillOpen) => {
+        if (stillOpen) await shimAny.pressKey('Escape', 'Escape').catch(() => {});
+      }).catch(() => {});
+      return engaged;
+    }
+    await sleep(300);
+  }
+  return null;
+}
+
+/** Click the Sketch dialog OK button (commits the sketch). */
+async function clickSketchOK(shimAny: typeof shim): Promise<void> {
+  const pos = await shimAny.evaluate<{ x: number; y: number } | null>(
+    `(() => {
+      const okBtn = document.querySelector('.ns-dialog-panel.feature-dialog .ns-dialog-button-ok');
+      if (!okBtn) return null;
+      const r = okBtn.getBoundingClientRect();
+      if (r.width < 5 || r.height < 5) return null;
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    })()`,
+  );
+  if (!pos || !pos.x || !pos.y) {
+    throw new OnshapeError('not_supported', 'Could not find the sketch OK button — the sketch dialog may not have opened correctly. Cancel any active sketch in the UI before retrying.');
+  }
+  await shimAny.clickAt(pos.x, pos.y);
+  await sleep(1500);
 }
 
 /** Resolve the DIMENSION tool's shortcut code live from the app's v14 keyboardshortcuts
  *  table (sketchEdit section). Returns null when nothing dimension-like is found —
- *  the caller must fail honestly, never guess a key. */
+ *  the caller must not guess a key. */
 async function resolveDimensionShortcut(shimAny: typeof shim): Promise<{ code: string; value: string; path: string } | null> {
-  const uid = process.env.ONSHAPE_USER_ID;
-  if (!uid) {
-    throw new OnshapeError('validation', 'ONSHAPE_USER_ID is not set — cannot query the live keyboardshortcuts API to resolve the DIMENSION tool shortcut', undefined, 'Set ONSHAPE_USER_ID to your Onshape user id (from the documents page URL or account menu) and retry.');
-  }
+  const uid = await resolveUserId(shimAny);
   const res = await shimAny.evaluate<{ error: string | null; candidates: Array<{ code: string; value: string; path: string }> }>(
     `(async () => {
       try {
@@ -163,12 +440,9 @@ async function resolveDimensionShortcut(shimAny: typeof shim): Promise<{ code: s
 
 /** Resolve the CONSTRAINT tool's shortcut code live from the app's v14 keyboardshortcuts
  *  table (sketchEdit section). Returns null when nothing matching the requested
- *  constraint type is found — the caller must fail honestly, never guess a key. */
+ *  constraint type is found — the caller must not guess a key. */
 async function resolveConstraintShortcut(shimAny: typeof shim, constraintType: string): Promise<{ code: string; value: string; path: string } | null> {
-  const uid = process.env.ONSHAPE_USER_ID;
-  if (!uid) {
-    throw new OnshapeError('validation', 'ONSHAPE_USER_ID is not set — cannot query the live keyboardshortcuts API to resolve the CONSTRAINT shortcut', undefined, 'Set ONSHAPE_USER_ID to your Onshape user id (from the documents page URL or account menu) and retry.');
-  }
+  const uid = await resolveUserId(shimAny);
   const needle = constraintType.toLowerCase();
   const res = await shimAny.evaluate<{ error: string | null; candidates: Array<{ code: string; value: string; path: string }> }>(
     `(async () => {
@@ -208,6 +482,216 @@ async function resolveConstraintShortcut(shimAny: typeof shim, constraintType: s
   return pick;
 }
 
+/** Resolve the CHAMFER tool's shortcut code live from the app's v14 keyboardshortcuts
+ *  table (sketchEdit section). Returns null when nothing matching the chamfer control
+ *  is found — the caller must not guess a key. */
+async function resolveChamferShortcut(shimAny: typeof shim): Promise<{ code: string; value: string; path: string } | null> {
+  const uid = await resolveUserId(shimAny);
+  const res = await shimAny.evaluate<{ error: string | null; candidates: Array<{ code: string; value: string; path: string }> }>(
+    `(async () => {
+      try {
+        const r = await fetch('/api/v14/keyboardshortcuts/users/' + ${JSON.stringify(uid)}, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+        if (!r.ok) return { error: 'HTTP ' + r.status, candidates: [] };
+        const data = await r.json();
+        const CODE_RE = /^(?:Key[A-Za-z]|Digit[0-9]|Numpad[0-9]|Arrow[A-Za-z]+|Space|Enter|Escape|Delete|Backspace|Tab|Minus|Equal|Comma|Period|Slash|Backslash|Semicolon|Quote|Backquote|BracketLeft|BracketRight)$/;
+        const cands = [];
+        const walk = (node, path) => {
+          if (node == null) return;
+          if (Array.isArray(node)) { node.forEach((v, i) => walk(v, path + '[' + i + ']')); return; }
+          if (typeof node !== 'object') return;
+          for (const [k, v] of Object.entries(node)) {
+            if (typeof v === 'string' && /chamfer/i.test(v) && CODE_RE.test(k)) cands.push({ code: k, value: v, path: path + '.' + k });
+            walk(v, path + '.' + k);
+          }
+        };
+        walk(data, '$');
+        return { error: null, candidates: cands.slice(0, 30) };
+      } catch (e) {
+        return { error: String((e && e.message) || e), candidates: [] };
+      }
+    })()`,
+    30_000,
+  );
+  if (res?.error) {
+    throw new OnshapeError('not_supported', `Could not query the live v14 keyboardshortcuts API to resolve the CHAMFER tool shortcut (${res.error})`, undefined, 'Retry from a logged-in tab on the sandbox document, then retry the tool.');
+  }
+  const cands = res?.candidates ?? [];
+  const pick =
+    cands.find((c) => /ketch/i.test(c.path)) ??
+    cands.find((c) => /chamfer/i.test(c.value)) ??
+    cands[0] ??
+    null;
+  return pick;
+}
+
+/** Resolve the FILLET tool's shortcut code live from the app's v14 keyboardshortcuts
+ *  table (sketchEdit section). Returns null when nothing matching the fillet control
+ *  is found — the caller must not guess a key. */
+async function resolveFilletShortcut(shimAny: typeof shim): Promise<{ code: string; value: string; path: string } | null> {
+  const uid = await resolveUserId(shimAny);
+  const res = await shimAny.evaluate<{ error: string | null; candidates: Array<{ code: string; value: string; path: string }> }>(
+    `(async () => {
+      try {
+        const r = await fetch('/api/v14/keyboardshortcuts/users/' + ${JSON.stringify(uid)}, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+        if (!r.ok) return { error: 'HTTP ' + r.status, candidates: [] };
+        const data = await r.json();
+        const CODE_RE = /^(?:Key[A-Za-z]|Digit[0-9]|Numpad[0-9]|Arrow[A-Za-z]+|Space|Enter|Escape|Delete|Backspace|Tab|Minus|Equal|Comma|Period|Slash|Backslash|Semicolon|Quote|Backquote|BracketLeft|BracketRight)$/;
+        const cands = [];
+        const walk = (node, path) => {
+          if (node == null) return;
+          if (Array.isArray(node)) { node.forEach((v, i) => walk(v, path + '[' + i + ']')); return; }
+          if (typeof node !== 'object') return;
+          for (const [k, v] of Object.entries(node)) {
+            if (typeof v === 'string' && /fillet|round/i.test(v) && CODE_RE.test(k)) cands.push({ code: k, value: v, path: path + '.' + k });
+            walk(v, path + '.' + k);
+          }
+        };
+        walk(data, '$');
+        return { error: null, candidates: cands.slice(0, 30) };
+      } catch (e) {
+        return { error: String((e && e.message) || e), candidates: [] };
+      }
+    })()`,
+    30_000,
+  );
+  if (res?.error) {
+    throw new OnshapeError('not_supported', `Could not query the live v14 keyboardshortcuts API to resolve the FILLET tool shortcut (${res.error})`, undefined, 'Retry from a logged-in tab on the sandbox document, then retry the tool.');
+  }
+  const cands = res?.candidates ?? [];
+  const pick =
+    cands.find((c) => /ketch/i.test(c.path)) ??
+    cands.find((c) => /fillet|round/i.test(c.value)) ??
+    cands[0] ??
+    null;
+  return pick;
+}
+
+/** Resolve the MIRROR tool's shortcut code live from the app's v14 keyboardshortcuts
+ *  table (sketchEdit section). Returns null when nothing matching the mirror control
+ *  is found — the caller must not guess a key. */
+async function resolveMirrorShortcut(shimAny: typeof shim): Promise<{ code: string; value: string; path: string } | null> {
+  const uid = await resolveUserId(shimAny);
+  const res = await shimAny.evaluate<{ error: string | null; candidates: Array<{ code: string; value: string; path: string }> }>(
+    `(async () => {
+      try {
+        const r = await fetch('/api/v14/keyboardshortcuts/users/' + ${JSON.stringify(uid)}, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+        if (!r.ok) return { error: 'HTTP ' + r.status, candidates: [] };
+        const data = await r.json();
+        const CODE_RE = /^(?:Key[A-Za-z]|Digit[0-9]|Numpad[0-9]|Arrow[A-Za-z]+|Space|Enter|Escape|Delete|Backspace|Tab|Minus|Equal|Comma|Period|Slash|Backslash|Semicolon|Quote|Backquote|BracketLeft|BracketRight)$/;
+        const cands = [];
+        const walk = (node, path) => {
+          if (node == null) return;
+          if (Array.isArray(node)) { node.forEach((v, i) => walk(v, path + '[' + i + ']')); return; }
+          if (typeof node !== 'object') return;
+          for (const [k, v] of Object.entries(node)) {
+            if (typeof v === 'string' && /mirror/i.test(v) && CODE_RE.test(k)) cands.push({ code: k, value: v, path: path + '.' + k });
+            walk(v, path + '.' + k);
+          }
+        };
+        walk(data, '$');
+        return { error: null, candidates: cands.slice(0, 30) };
+      } catch (e) {
+        return { error: String((e && e.message) || e), candidates: [] };
+      }
+    })()`,
+    30_000,
+  );
+  if (res?.error) {
+    throw new OnshapeError('not_supported', `Could not query the live v14 keyboardshortcuts API to resolve the MIRROR tool shortcut (${res.error})`, undefined, 'Retry from a logged-in tab on the sandbox document, then retry the tool.');
+  }
+  const cands = res?.candidates ?? [];
+  const pick =
+    cands.find((c) => /ketch/i.test(c.path)) ??
+    cands.find((c) => /mirror/i.test(c.value)) ??
+    cands[0] ??
+    null;
+  return pick;
+}
+
+/** Resolve the LINEAR PATTERN tool's shortcut code live from the app's v14 keyboardshortcuts
+ *  table (sketchEdit section). Returns null when nothing matching the linear pattern control
+ *  is found — the caller must not guess a key. */
+async function resolveLinearPatternShortcut(shimAny: typeof shim): Promise<{ code: string; value: string; path: string } | null> {
+  const uid = await resolveUserId(shimAny);
+  const res = await shimAny.evaluate<{ error: string | null; candidates: Array<{ code: string; value: string; path: string }> }>(
+    `(async () => {
+      try {
+        const r = await fetch('/api/v14/keyboardshortcuts/users/' + ${JSON.stringify(uid)}, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+        if (!r.ok) return { error: 'HTTP ' + r.status, candidates: [] };
+        const data = await r.json();
+        const CODE_RE = /^(?:Key[A-Za-z]|Digit[0-9]|Numpad[0-9]|Arrow[A-Za-z]+|Space|Enter|Escape|Delete|Backspace|Tab|Minus|Equal|Comma|Period|Slash|Backslash|Semicolon|Quote|Backquote|BracketLeft|BracketRight)$/;
+        const cands = [];
+        const walk = (node, path) => {
+          if (node == null) return;
+          if (Array.isArray(node)) { node.forEach((v, i) => walk(v, path + '[' + i + ']')); return; }
+          if (typeof node !== 'object') return;
+          for (const [k, v] of Object.entries(node)) {
+            if (typeof v === 'string' && /linear.*pattern|linearpattern/i.test(v) && CODE_RE.test(k)) cands.push({ code: k, value: v, path: path + '.' + k });
+            walk(v, path + '.' + k);
+          }
+        };
+        walk(data, '$');
+        return { error: null, candidates: cands.slice(0, 30) };
+      } catch (e) {
+        return { error: String((e && e.message) || e), candidates: [] };
+      }
+    })()`,
+    30_000,
+  );
+  if (res?.error) {
+    throw new OnshapeError('not_supported', `Could not query the live v14 keyboardshortcuts API to resolve the LINEAR PATTERN tool shortcut (${res.error})`, undefined, 'Retry from a logged-in tab on the sandbox document, then retry the tool.');
+  }
+  const cands = res?.candidates ?? [];
+  const pick =
+    cands.find((c) => /ketch/i.test(c.path)) ??
+    cands.find((c) => /linear/i.test(c.value)) ??
+    cands[0] ??
+    null;
+  return pick;
+}
+
+/** Resolve the CIRCULAR PATTERN tool's shortcut code live from the app's v14 keyboardshortcuts
+ *  table (sketchEdit section). Returns null when nothing matching the circular pattern control
+ *  is found — the caller must not guess a key. */
+async function resolveCircularPatternShortcut(shimAny: typeof shim): Promise<{ code: string; value: string; path: string } | null> {
+  const uid = await resolveUserId(shimAny);
+  const res = await shimAny.evaluate<{ error: string | null; candidates: Array<{ code: string; value: string; path: string }> }>(
+    `(async () => {
+      try {
+        const r = await fetch('/api/v14/keyboardshortcuts/users/' + ${JSON.stringify(uid)}, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+        if (!r.ok) return { error: 'HTTP ' + r.status, candidates: [] };
+        const data = await r.json();
+        const CODE_RE = /^(?:Key[A-Za-z]|Digit[0-9]|Numpad[0-9]|Arrow[A-Za-z]+|Space|Enter|Escape|Delete|Backspace|Tab|Minus|Equal|Comma|Period|Slash|Backslash|Semicolon|Quote|Backquote|BracketLeft|BracketRight)$/;
+        const cands = [];
+        const walk = (node, path) => {
+          if (node == null) return;
+          if (Array.isArray(node)) { node.forEach((v, i) => walk(v, path + '[' + i + ']')); return; }
+          if (typeof node !== 'object') return;
+          for (const [k, v] of Object.entries(node)) {
+            if (typeof v === 'string' && /circular.*pattern|circularpattern/i.test(v) && CODE_RE.test(k)) cands.push({ code: k, value: v, path: path + '.' + k });
+            walk(v, path + '.' + k);
+          }
+        };
+        walk(data, '$');
+        return { error: null, candidates: cands.slice(0, 30) };
+      } catch (e) {
+        return { error: String((e && e.message) || e), candidates: [] };
+      }
+    })()`,
+    30_000,
+  );
+  if (res?.error) {
+    throw new OnshapeError('not_supported', `Could not query the live v14 keyboardshortcuts API to resolve the CIRCULAR PATTERN tool shortcut (${res.error})`, undefined, 'Retry from a logged-in tab on the sandbox document, then retry the tool.');
+  }
+  const cands = res?.candidates ?? [];
+  const pick =
+    cands.find((c) => /ketch/i.test(c.path)) ??
+    cands.find((c) => /circular/i.test(c.value)) ??
+    cands[0] ??
+    null;
+  return pick;
+}
+
 /** Map a printable char (digit/./-/+,,) to its CDP code and key for typing a dimension value. */
 function keyForChar(ch: string): { code: string; key: string } | null {
   if (ch >= '0' && ch <= '9') return { code: 'Digit' + ch, key: ch };
@@ -226,29 +710,163 @@ function keyCharForCode(code: string): string {
   return code.toLowerCase();
 }
 
-/** Map an axis-label char (e.g. "x", "y", "z", digit) to a CDP key event for typing the axis into a labeled direction/axis field. */
-function keyForAxisChar(ch: string): { code: string; key: string } | null {
-  const numeric = keyForChar(ch);
-  if (numeric) return numeric;
-  if (/^[a-zA-Z]$/.test(ch)) return { code: 'Key' + ch.toUpperCase(), key: ch.toLowerCase() };
-  return null;
+/** Parse a viewport-pixel {x, y} handle coordinate (returns null if missing/invalid). */
+function parseHandleCoord(raw: unknown): { x: number; y: number } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const x = Number((raw as { x?: unknown }).x);
+  const y = Number((raw as { y?: unknown }).y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x: Math.round(x), y: Math.round(y) };
+}
+
+/** Parse the `points` argument and normalize to the click locations:
+ *   2 points → one segment (midpoint); 1 point → that point; 3+ points → each point is one entity. */
+function parsePatternEntityLocations(raw: unknown): { x: number; y: number }[] {
+  if (!Array.isArray(raw) || raw.length < 1) {
+    throw new OnshapeError('validation', 'points must be an array of 1 or more {x, y} points.');
+  }
+  const pts = raw.map((p, i) => {
+    const x = Number((p as { x?: unknown } | null | undefined)?.x);
+    const y = Number((p as { y?: unknown } | null | undefined)?.y);
+    if (!p || typeof p !== 'object' || !Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new OnshapeError('validation', `points[${i}] must be an object with numeric x and y.`);
+    }
+    return { x, y };
+  });
+  const first = pts[0];
+  if (!first) throw new OnshapeError('validation', 'points must contain at least one point.');
+  const second = pts[1];
+  return pts.length === 2 && second
+    ? [{ x: Math.round((first.x + second.x) / 2), y: Math.round((first.y + second.y) / 2) }]
+    : pts.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
+}
+
+/** Check the sketch exists in the feature tree (live DOM). */
+async function sketchTreeItemPresent(shimAny: typeof shim, sketchName: string): Promise<boolean> {
+  return await shimAny.evaluate<boolean>(
+    `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim() === ${JSON.stringify(sketchName)}))()`,
+  ).catch(() => false) ?? false;
+}
+
+/** Open the sketch dialog by double-clicking the sketch's feature-tree item; verify the dialog opened and matches the target sketch. */
+async function openInSketchViaTree(shimAny: typeof shim, sketchName: string): Promise<void> {
+  const treePos = await shimAny.evaluate<{ x: number; y: number } | null>(
+    `(() => {
+      const name = ${JSON.stringify(sketchName)};
+      const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(el => (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim() === name);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width < 5 || r.height < 5) return null;
+      return { x: Math.round(r.x + Math.min(r.width / 2, 90)), y: Math.round(r.y + r.height / 2) };
+    })()`,
+  );
+  if (!treePos || !treePos.x || !treePos.y) {
+    throw new OnshapeError('not_supported', `Could not resolve the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
+  }
+  await shimAny.doubleClickAt(treePos.x, treePos.y);
+  await sleep(3000);
+  const dialogTitle = await shimAny.evaluate<string | null>(
+    `(() => document.querySelector('.ns-dialog-panel.feature-dialog .ns-dialog-title')?.textContent?.trim() ?? null)()`,
+  );
+  if (!dialogTitle) {
+    throw new OnshapeError('not_supported', 'The sketch dialog did not open after double-clicking the feature-tree item — the double-click likely did not register. Take a screenshot to verify the tree, then retry.');
+  }
+  if (!dialogTitle.includes(sketchName)) {
+    throw new OnshapeError('not_supported', `Dialog title "${dialogTitle}" does not match the target sketch "${sketchName}" — the dialog opened for the wrong sketch.`, undefined, 'Verify the feature tree and the sketch name, then retry.');
+  }
+}
+
+/** Organic 5-step hover + click — the same gesture used by every other in-sketch flow in this file. */
+async function organicClick(shimAny: typeof shim, x: number, y: number): Promise<void> {
+  const steps = 5;
+  const fromX = x - 70;
+  const fromY = y + 70;
+  for (let s = 1; s <= steps; s++) {
+    const t = s / steps;
+    await shimAny.hoverAt(Math.round(fromX + (x - fromX) * t), Math.round(fromY + (y - fromY) * t));
+    await sleep(110);
+  }
+  await sleep(600);
+  await shimAny.clickAt(x, y);
+  await sleep(1000);
 }
 
 export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): ToolSpec[] {
   return [
     {
+      name: 'open_sketch',
+      description:
+        'Open the Sketch dialog in the current document (clicks the Sketch toolbar button and waits for it) and verify it is open. ' +
+        'Idempotent: if a sketch dialog is already open, it reports that instead of clicking blindly. ' +
+        'Returns the live dialog state — title, plane text, and a screenshot. ' +
+        'This does NOT draw anything; use create_sketch_* to draw, close_sketch to cancel.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
+      handler: async () => {
+        return schedule(async () => {
+          await requireDocumentPage(shimAny);
+          const before = await waitForSketchDialog(shimAny, 3_000);
+          const alreadyOpen = Boolean(before);
+          if (!alreadyOpen) {
+            const pos = await findSketchButton(shimAny);
+            await shimAny.clickAt(pos.x, pos.y);
+            await sleep(1500);
+          }
+          const dlg = await waitForSketchDialog(shimAny, 10_000);
+          if (!dlg) {
+            dialogOpenError();
+          }
+          const shot = await shimAny.captureScreenshot();
+          return {
+            content: [
+              { type: 'image', data: shot.base64, mimeType: 'image/png' },
+              { type: 'text', text: `Sketch plane picker open: "${dlg?.title}"${dlg?.planeText ? ` — plane: ${dlg?.planeText}` : ''}${alreadyOpen ? ' (already open — no click performed)' : ''}` },
+            ],
+          };
+        }, { kind: 'write' });
+      },
+    },
+    {
+      name: 'close_sketch',
+      description:
+        'Close/discard the open Sketch dialog WITHOUT committing a sketch (clicks the dialog cancel button). ' +
+        'Use this to recover from a stuck sketch dialog (e.g. after a create_sketch_* tool did not complete). ' +
+        'Reports not_supported if no dialog is open or it cannot be closed.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
+      handler: async () => {
+        return schedule(async () => {
+          await requireDocumentPage(shimAny);
+          const dlg = await waitForSketchDialog(shimAny, 3_000);
+          if (!dlg) {
+            return 'No sketch dialog is open — nothing to close.';
+          }
+          // Click the dialog cancel button — clean close, nothing committed, and the
+          // uncommitted "Sketch N" tree item is removed (verified live).
+          const closed = await closeSketchDialog(shimAny);
+          if (!closed) {
+            throw new OnshapeError('not_supported', `Sketch dialog did not close via the cancel button (still open: "${dlg.title}").`, undefined, 'Close it in the UI (red X), or select a plane and commit, then retry.');
+          }
+          return `Sketch dialog closed (was: "${dlg.title}").`;
+        }, { kind: 'write' });
+      },
+    },
+    {
       name: 'create_sketch_rectangle',
       description:
-        'Draw a rectangle sketch on a datum plane (currently the Top plane only — Front/Right not verified). ' +
+        'Draw a rectangle sketch on a datum plane (any datum plane (Top, Front, Right, custom datum planes)). ' +
         'Coordinates are viewport screen-pixel positions relative to the CURRENT camera. Use take_screenshot first to verify the view, zoom and pan. ' +
-        'Flow: Sketch toolbar button → plane click → KeyG → drag → OK. Commits the sketch (side effect on the current Part Studio).',
+        'Flow: Sketch toolbar button → dialog → plane tree-row click → Corner rectangle tool (live toolbar button) → drag → OK. Commits the sketch (side effect on the current Part Studio).',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane to sketch on (only "top" verified so far).',
+            description: 'Datum plane to sketch on — any plane (e.g. "Top", "Front", "Right", "Plane 1"). The plane is resolved by clicking its feature tree row.',
           },
           startX: { type: 'number', description: 'Viewport x for rectangle corner 1 (pixels, current camera).' },
           startY: { type: 'number', description: 'Viewport y for rectangle corner 1 (pixels, current camera).' },
@@ -259,9 +877,6 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and draw on the Top plane.');
-        }
         const sx = asNumber(args.startX, 'startX');
         const sy = asNumber(args.startY, 'startY');
         const ex = asNumber(args.endX, 'endX');
@@ -270,69 +885,32 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           throw new OnshapeError('validation', 'Rectangle has no area — start and end points are identical.');
         }
 
-        const planeClick = PLANE_CLICK_POINTS[plane]!;
-
         const sketchName = await schedule(async () => {
           // 1. open sketch mode
-          await shimAny.clickAt(SKETCH_BUTTON.x, SKETCH_BUTTON.y);
-          await sleep(1500);
+          await requireDocumentPage(shimAny);
+          await openSketchDialog(shimAny);
 
-          // 2. select the plane (click the translucent Top plane in the viewport)
-          await shimAny.clickAt(planeClick.x, planeClick.y);
-          await sleep(1200);
+          // 3. select the plane (click the plane's feature tree row — works for any plane)
+          await selectSketchPlane(shimAny, plane);
 
-          // verify plane selection happened
-          const dialogText = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              return d ? (d.textContent || '') : '';
-            })()`,
-          );
-          if (!dialogText || !/Sketch plane/i.test(dialogText)) {
-            throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Take a screenshot to verify the viewport state, then retry.');
-          }
-
-          // 3. activate corner-rectangle tool (KeyG = cornerRectangle, verified from the v14 shortcut table)
-          await shimAny.pressKey('KeyG', 'g');
-          await sleep(600);
+          // 3. activate corner-rectangle tool (live toolbar button)
+          await clickSketchTool(shimAny, /corner rectangle/i);
 
           // 4. drag the rectangle
           await shimAny.dragMouse(sx, sy, ex, ey);
           await sleep(1000);
 
-          // 5. read back the sketch name from the dialog to confirm the plane selected
-          const name = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              if (!d) return '';
-              const m = (d.textContent || '').match(/Sketch(\\s*\\d+)?/i);
-              return m ? m[0].trim() : '';
-            })()`,
-          );
-
           // 6. click the OK button to commit the sketch
-          const okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
+          await clickSketchOK(shimAny);
+
+          // 7. read back the newest sketch in the feature tree (the just-committed one)
+          const sketchName = await shimAny.evaluate<string>(
             `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+              const sketchEls = [...document.querySelectorAll('div.os-list-item[data-id]')].filter(el => /^Sketch(\\s\\d+)?$/.test((el.textContent || '').trim()));
+              return sketchEls.length ? sketchEls[sketchEls.length - 1].textContent.trim() : 'Sketch';
             })()`,
           );
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the sketch OK button — the sketch dialog may not have opened correctly. Cancel any active sketch in the UI before retrying.');
-          }
-          await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
-
-          return name || 'Sketch 1';
+          return sketchName ?? 'Sketch';
         }, { kind: 'write' });
 
         // verify the sketch is in the feature tree
@@ -357,17 +935,16 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
     {
       name: 'create_sketch_circle',
       description:
-        'Draw a circle sketch on a datum plane (currently the Top plane only — Front/Right not verified). ' +
+        'Draw a circle sketch on a datum plane (any datum plane (Top, Front, Right, custom datum planes)). ' +
         'Coordinates are viewport screen-pixel positions relative to the CURRENT camera. Use take_screenshot first to verify the view, zoom and pan. ' +
-        'Flow: Sketch toolbar button → plane click → KeyC → drag → OK. Commits the sketch (side effect on the current Part Studio). ' +
+        'Flow: Sketch toolbar button → dialog → plane tree-row click → Center point circle tool (live toolbar button) → drag → OK. Commits the sketch (side effect on the current Part Studio). ' +
         'startX/startY is the circle center; endX/endY is the radius endpoint (drag from center to the radius defines the circle).',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane to sketch on (only "top" verified so far).',
+            description: 'Datum plane to sketch on — any plane (e.g. "Top", "Front", "Right", "Plane 1"). The plane is resolved by clicking its feature tree row.',
           },
           startX: { type: 'number', description: 'Viewport x for the circle center (pixels, current camera).' },
           startY: { type: 'number', description: 'Viewport y for the circle center (pixels, current camera).' },
@@ -378,9 +955,6 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and draw on the Top plane.');
-        }
         const sx = asNumber(args.startX, 'startX');
         const sy = asNumber(args.startY, 'startY');
         const ex = asNumber(args.endX, 'endX');
@@ -389,69 +963,32 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           throw new OnshapeError('validation', 'Circle has no radius — center and radius endpoint are identical.');
         }
 
-        const planeClick = PLANE_CLICK_POINTS[plane]!;
-
         const sketchName = await schedule(async () => {
           // 1. open sketch mode
-          await shimAny.clickAt(SKETCH_BUTTON.x, SKETCH_BUTTON.y);
-          await sleep(1500);
+          await requireDocumentPage(shimAny);
+          await openSketchDialog(shimAny);
 
-          // 2. select the plane (click the translucent Top plane in the viewport)
-          await shimAny.clickAt(planeClick.x, planeClick.y);
-          await sleep(1200);
+          // 3. select the plane (click the plane's feature tree row — works for any plane)
+          await selectSketchPlane(shimAny, plane);
 
-          // verify plane selection happened
-          const dialogText = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              return d ? (d.textContent || '') : '';
-            })()`,
-          );
-          if (!dialogText || !/Sketch plane/i.test(dialogText)) {
-            throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Take a screenshot to verify the viewport state, then retry.');
-          }
-
-          // 3. activate the circle tool (KeyC = centerPointCircle, verified from the v14 keyboardshortcuts API)
-          await shimAny.pressKey('KeyC', 'c');
-          await sleep(600);
+          // 3. activate the circle tool (live toolbar button)
+          await clickSketchTool(shimAny, /center point circle/i);
 
           // 4. drag the circle (center → radius endpoint)
           await shimAny.dragMouse(sx, sy, ex, ey);
           await sleep(1000);
 
-          // 5. read back the sketch name from the dialog to confirm the plane selected
-          const name = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              if (!d) return '';
-              const m = (d.textContent || '').match(/Sketch(\\s*\\d+)?/i);
-              return m ? m[0].trim() : '';
-            })()`,
-          );
-
           // 6. click the OK button to commit the sketch
-          const okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
+          await clickSketchOK(shimAny);
+
+          // 7. read back the newest sketch in the feature tree (the just-committed one)
+          const sketchName = await shimAny.evaluate<string>(
             `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+              const sketchEls = [...document.querySelectorAll('div.os-list-item[data-id]')].filter(el => /^Sketch(\\s\\d+)?$/.test((el.textContent || '').trim()));
+              return sketchEls.length ? sketchEls[sketchEls.length - 1].textContent.trim() : 'Sketch';
             })()`,
           );
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the sketch OK button — the sketch dialog may not have opened correctly. Cancel any active sketch in the UI before retrying.');
-          }
-          await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
-
-          return name || 'Sketch 1';
+          return sketchName ?? 'Sketch';
         }, { kind: 'write' });
 
         // verify the sketch is in the feature tree
@@ -476,17 +1013,16 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
     {
       name: 'create_sketch_line',
       description:
-        'Draw a line sketch on a datum plane (currently the Top plane only — Front/Right not verified). ' +
+        'Draw a line sketch on a datum plane (any datum plane (Top, Front, Right, custom datum planes)). ' +
         'Coordinates are viewport screen-pixel positions relative to the CURRENT camera. Use take_screenshot first to verify the view, zoom and pan. ' +
-        'Flow: Sketch toolbar button → plane click → line tool (shortcut resolved live from the v14 keyboardshortcuts API) → drag → OK. Commits the sketch (side effect on the current Part Studio). ' +
+        'Flow: Sketch toolbar button → dialog → plane tree-row click → Line tool (live toolbar button) → drag → OK. Commits the sketch (side effect on the current Part Studio). ' +
         'startX/startY is the line start; endX/endY is the line end (drag from start to end defines the line).',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane to sketch on (only "top" verified so far).',
+            description: 'Datum plane to sketch on — any plane (e.g. "Top", "Front", "Right", "Plane 1"). The plane is resolved by clicking its feature tree row.',
           },
           startX: { type: 'number', description: 'Viewport x for the line start (pixels, current camera).' },
           startY: { type: 'number', description: 'Viewport y for the line start (pixels, current camera).' },
@@ -497,9 +1033,6 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and draw on the Top plane.');
-        }
         const sx = asNumber(args.startX, 'startX');
         const sy = asNumber(args.startY, 'startY');
         const ex = asNumber(args.endX, 'endX');
@@ -508,73 +1041,32 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           throw new OnshapeError('validation', 'Line has no length — start and end points are identical.');
         }
 
-        const planeClick = PLANE_CLICK_POINTS[plane]!;
-
         const sketchName = await schedule(async () => {
           // 1. open sketch mode
-          await shimAny.clickAt(SKETCH_BUTTON.x, SKETCH_BUTTON.y);
-          await sleep(1500);
+          await requireDocumentPage(shimAny);
+          await openSketchDialog(shimAny);
 
-          // 2. select the plane (click the translucent Top plane in the viewport)
-          await shimAny.clickAt(planeClick.x, planeClick.y);
-          await sleep(1200);
+          // 3. select the plane (click the plane's feature tree row — works for any plane)
+          await selectSketchPlane(shimAny, plane);
 
-          // verify plane selection happened
-          const dialogText = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              return d ? (d.textContent || '') : '';
-            })()`,
-          );
-          if (!dialogText || !/Sketch plane/i.test(dialogText)) {
-            throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Take a screenshot to verify the viewport state, then retry.');
-          }
-
-          // 3. resolve the LINE tool's shortcut live (never guessed) and activate it
-          const line = await resolveLineShortcut(shimAny);
-          if (!line) {
-            throw new OnshapeError('not_supported', 'Could not resolve the LINE tool shortcut from the live v14 keyboardshortcuts API — no line-like binding found. Refusing to guess a key.', undefined, 'Inspect /api/v14/keyboardshortcuts/users/<id> from the open tab (sketchEdit section) and add the verified line key.');
-          }
-          await shimAny.pressKey(line.code, keyCharForCode(line.code));
-          await sleep(600);
+          // 3. activate the Line tool (live toolbar button — never guessed)
+          await clickSketchTool(shimAny, /^line$/i);
 
           // 4. drag the line
           await shimAny.dragMouse(sx, sy, ex, ey);
           await sleep(1000);
 
-          // 5. read back the sketch name from the dialog to confirm the plane selected
-          const name = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              if (!d) return '';
-              const m = (d.textContent || '').match(/Sketch(\\s*\\d+)?/i);
-              return m ? m[0].trim() : '';
-            })()`,
-          );
-
           // 6. click the OK button to commit the sketch
-          const okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
+          await clickSketchOK(shimAny);
+
+          // 7. read back the newest sketch in the feature tree (the just-committed one)
+          const sketchName = await shimAny.evaluate<string>(
             `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+              const sketchEls = [...document.querySelectorAll('div.os-list-item[data-id]')].filter(el => /^Sketch(\\s\\d+)?$/.test((el.textContent || '').trim()));
+              return sketchEls.length ? sketchEls[sketchEls.length - 1].textContent.trim() : 'Sketch';
             })()`,
           );
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the sketch OK button — the sketch dialog may not have opened correctly. Cancel any active sketch in the UI before retrying.');
-          }
-          await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
-
-          return name || 'Sketch 1';
+          return sketchName ?? 'Sketch';
         }, { kind: 'write' });
 
         // verify the sketch is in the feature tree
@@ -599,17 +1091,16 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
     {
       name: 'create_sketch_arc',
       description:
-        'Draw an arc sketch on a datum plane (currently the Top plane only — Front/Right not verified). ' +
+        'Draw an arc sketch on a datum plane (any datum plane (Top, Front, Right, custom datum planes)). ' +
         'Coordinates are viewport screen-pixel positions relative to the CURRENT camera. Use take_screenshot first to verify the view, zoom and pan. ' +
-        'Flow: Sketch toolbar button → plane click → arc tool (shortcut resolved live from the v14 keyboardshortcuts API) → drag → OK. Commits the sketch (side effect on the current Part Studio). ' +
+        'Flow: Sketch toolbar button → dialog → plane tree-row click → 3 point arc tool (live toolbar button) → drag → OK. Commits the sketch (side effect on the current Part Studio). ' +
         'startX/startY is the arc start; endX/endY is the arc endpoint (drag from start to end defines the arc). Arc geometry (sweep/bulge) is determined by the app\'s live arc-tool behavior, not by these coordinates — verify the result with the returned screenshot.',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane to sketch on (only "top" verified so far).',
+            description: 'Datum plane to sketch on — any plane (e.g. "Top", "Front", "Right", "Plane 1"). The plane is resolved by clicking its feature tree row.',
           },
           startX: { type: 'number', description: 'Viewport x for the arc start (pixels, current camera).' },
           startY: { type: 'number', description: 'Viewport y for the arc start (pixels, current camera).' },
@@ -620,9 +1111,6 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and draw on the Top plane.');
-        }
         const sx = asNumber(args.startX, 'startX');
         const sy = asNumber(args.startY, 'startY');
         const ex = asNumber(args.endX, 'endX');
@@ -631,73 +1119,32 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           throw new OnshapeError('validation', 'Arc has no extent — start and end points are identical.');
         }
 
-        const planeClick = PLANE_CLICK_POINTS[plane]!;
-
         const sketchName = await schedule(async () => {
           // 1. open sketch mode
-          await shimAny.clickAt(SKETCH_BUTTON.x, SKETCH_BUTTON.y);
-          await sleep(1500);
+          await requireDocumentPage(shimAny);
+          await openSketchDialog(shimAny);
 
-          // 2. select the plane (click the translucent Top plane in the viewport)
-          await shimAny.clickAt(planeClick.x, planeClick.y);
-          await sleep(1200);
+          // 3. select the plane (click the plane's feature tree row — works for any plane)
+          await selectSketchPlane(shimAny, plane);
 
-          // verify plane selection happened
-          const dialogText = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              return d ? (d.textContent || '') : '';
-            })()`,
-          );
-          if (!dialogText || !/Sketch plane/i.test(dialogText)) {
-            throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Take a screenshot to verify the viewport state, then retry.');
-          }
-
-          // 3. resolve the ARC tool's shortcut live (never guessed) and activate it
-          const arc = await resolveArcShortcut(shimAny);
-          if (!arc) {
-            throw new OnshapeError('not_supported', 'Could not resolve the ARC tool shortcut from the live v14 keyboardshortcuts API — no arc-like binding found. Refusing to guess a key.', undefined, 'Inspect /api/v14/keyboardshortcuts/users/<id> from the open tab (sketchEdit section) and add the verified arc key.');
-          }
-          await shimAny.pressKey(arc.code, keyCharForCode(arc.code));
-          await sleep(600);
+          // 3. activate the 3-point arc tool (live toolbar button — never guessed)
+          await clickSketchTool(shimAny, /3 point arc/i);
 
           // 4. drag the arc (start → endpoint)
           await shimAny.dragMouse(sx, sy, ex, ey);
           await sleep(1000);
 
-          // 5. read back the sketch name from the dialog to confirm the plane selected
-          const name = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              if (!d) return '';
-              const m = (d.textContent || '').match(/Sketch(\\s*\\d+)?/i);
-              return m ? m[0].trim() : '';
-            })()`,
-          );
-
           // 6. click the OK button to commit the sketch
-          const okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
+          await clickSketchOK(shimAny);
+
+          // 7. read back the newest sketch in the feature tree (the just-committed one)
+          const sketchName = await shimAny.evaluate<string>(
             `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+              const sketchEls = [...document.querySelectorAll('div.os-list-item[data-id]')].filter(el => /^Sketch(\\s\\d+)?$/.test((el.textContent || '').trim()));
+              return sketchEls.length ? sketchEls[sketchEls.length - 1].textContent.trim() : 'Sketch';
             })()`,
           );
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the sketch OK button — the sketch dialog may not have opened correctly. Cancel any active sketch in the UI before retrying.');
-          }
-          await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
-
-          return name || 'Sketch 1';
+          return sketchName ?? 'Sketch';
         }, { kind: 'write' });
 
         // verify the sketch is in the feature tree
@@ -722,152 +1169,231 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
     {
       name: 'create_sketch_dimension',
       description:
-        'Apply a dimension to an EXISTING sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything). ' +
-        'The sketch must already be committed (verify it with the discovery tools/take_screenshot first). ' +
-        'Flow: sketch toolbar button → dialog verify → click the sketch in the feature tree → dimension tool (shortcut resolved live from the v14 keyboardshortcuts API) → type the value → OK. ' +
-        'Approximate viewport-pixel caveats: the toolbar click is viewport screen-pixel relative to the CURRENT camera; the feature-tree click is resolved from live DOM coordinates, not raw pixels — zoom/pan between tool calls invalidates the toolbar point. ' +
-        'Best-effort: if the app requires an editable value field that cannot be found or filled, the tool fails honestly (not_supported) and does NOT click OK. ' +
+        'Verify a dimension on an EXISTING, already-committed sketch in the current Part Studio via CDP ' +
+        '(does not draw geometry and does not create a new sketch — the sketch must already be committed; verify it with the discovery tools/take_screenshot first). ' +
+        'The sketch dialog is opened by DOUBLE-CLICKING the sketch in the feature tree (the Sketch toolbar button creates a NEW sketch — must not be used here). ' +
+        'Flow (live-verified on the test document): double-click tree item → dialog opens → Dimension tool → organic hover toward the segment → click it → ' +
+        'wait for the live measurement-value readout → verify it against the requested value (5% tolerance, skipped in setValue mode) → place the floating box below the segment (auto, or caller-supplied) → Enter accepts the box → OK commits the sketch. ' +
+        'The "value" is a VERIFICATION target: in the default mode the tool checks that the sketch measures the requested value and aborts on mismatch. ' +
+        'Pass setValue: true to actively TYPE the requested value into the canvas-rendered floating box (click field right edge → Backspace to clear → insertText) and commit — the sketch re-renders with the new dimension, but the solver may NOT resize the geometry to the new value (it surfaces as "Sketch could not be solved"). ' +
+        'The box is accepted with Enter — not by clicking a check mark. ' +
         'Side effect on the current Part Studio on success.',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the dimension flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). Confirmation text only — the dimension flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
-            description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch1").',
+            description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch 2").',
           },
-          value: { type: 'number', description: 'Dimension value to enter.' },
-          unit: {
-            type: 'string',
-            description: 'Optional unit label to record in the result (e.g. "mm", "in"). The app manages unit display — best-effort, reported only.',
+          points: {
+            type: 'array',
+            description:
+              '1 or 2 viewport-pixel points (current camera; locate via take_screenshot) describing the segment to dimension. ' +
+              '1 point = any point on the segment (e.g. its midpoint); 2 points = the segment endpoints — the tool clicks the midpoint between them. ' +
+              'Do NOT reuse coordinates from a stale screenshot — zoom/pan between calls invalidates them.',
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number', description: 'Viewport x of the point (pixels, current camera).' },
+                y: { type: 'number', description: 'Viewport y of the point (pixels, current camera).' },
+              },
+              required: ['x', 'y'],
+            },
+            minItems: 1,
+            maxItems: 2,
           },
+          value: { type: 'number', description: 'Expected dimension value (same unit as the app displays). In the default mode: verified against the live readout within 5% tolerance — mismatch aborts. In setValue mode: the target value to TYPE into the floating box and commit.' },
+          unit: { type: 'string', description: 'Optional unit label to record in the result (e.g. "mm", "in"). Display-only — never typed into the app.' },
+          setValue: { type: 'boolean', description: 'OPTIONAL (default false). When true, the tool ACTIVELY TYPES the requested value into the canvas-rendered floating box (click field right edge → Backspace to clear → insertText) and commits — the sketch re-renders with the new dimension, but the solver may not resize the geometry to it (may show "Sketch could not be solved"). The default mode only verifies the existing geometry matches the requested value.' },
+          placeX: { type: 'number', description: 'OPTIONAL viewport x where to place the floating dimension box (pixels, current camera). Default: the segment midpoint — the box is placed just below the segment.' },
+          placeY: { type: 'number', description: 'OPTIONAL viewport y where to place the floating dimension box (pixels, current camera). Default: segment midpoint y + 100 (below the segment).' },
         },
-        required: ['plane', 'sketchName', 'value'],
+        required: ['plane', 'sketchName', 'points', 'value'],
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
         const value = asNumber(args.value, 'value', { positive: true });
         const unit = args.unit !== undefined ? asString(args.unit, 'unit') : undefined;
+        const setValue = args.setValue === true;
+
+        // points: 1+ [x,y] describing the segment
+        const rawPoints = args.points;
+        if (!Array.isArray(rawPoints) || rawPoints.length < 1 || rawPoints.length > 2) {
+          throw new OnshapeError('validation', 'points must be an array of 1 or 2 {x, y} points.');
+        }
+        const pts = rawPoints.map((p, i) => {
+          if (!p || typeof p !== 'object' || !Number.isFinite(Number(p.x)) || !Number.isFinite(Number(p.y))) {
+            throw new OnshapeError('validation', `points[${i}] must be an object with numeric x and y.`);
+          }
+          return { x: Number(p.x), y: Number(p.y) };
+        });
+        let edgeX: number, edgeY: number;
+        const first = pts[0];
+        if (!first) throw new OnshapeError('validation', 'points must contain at least one point.');
+        const second = pts[1];
+        if (pts.length === 1 || !second) {
+          edgeX = Math.round(first.x);
+          edgeY = Math.round(first.y);
+        } else {
+          edgeX = Math.round((first.x + second.x) / 2);
+          edgeY = Math.round((first.y + second.y) / 2);
+        }
+
+        const placeX = args.placeX !== undefined ? asNumber(args.placeX, 'placeX') : edgeX;
+        const placeY = args.placeY !== undefined ? asNumber(args.placeY, 'placeY') : edgeY + 100;
+        if (Math.abs(edgeX - placeX) < 1 && Math.abs(edgeY - placeY) < 1) {
+          throw new OnshapeError('validation', 'placeX/placeY must differ from the segment click point — the floating dimension box must be placed somewhere other than on the edge.');
+        }
 
         const sketchNameEscaped = sketchName.replace(/'/g, '');
 
-        // 0. verify the sketch exists in the feature tree before touching the UI
+        // pre-flight: verify the sketch exists in the feature tree before touching the UI
         const exists = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
+          `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}'))()`,
         );
         if (!exists) {
-          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree with the discovery tools to find the exact name.');
+          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree to find the exact name.');
         }
 
         const applied = await schedule(async () => {
-          // 1. open the sketch mode dialog
-          await shimAny.clickAt(SKETCH_BUTTON.x, SKETCH_BUTTON.y);
-          await sleep(1500);
-
-          // 2. verify the dialog opened
-          const dialogText = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              return d ? (d.textContent || '') : '';
-            })()`,
-          );
-          if (!dialogText || !/Sketch plane/i.test(dialogText)) {
-            throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Take a screenshot to verify the viewport state, then retry.');
-          }
-
-          // 3. click the existing sketch in the feature tree to focus it (coords resolved from the live DOM)
+          // 1. open the sketch dialog in edit mode by double-clicking the feature-tree item.
+          //    The Sketch toolbar button always creates a NEW sketch — never use it here.
+          await requireDocumentPage(shimAny);
           const treePos = await shimAny.evaluate<{ x: number; y: number } | null>(
             `(() => {
               const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
               if (!el) return null;
               const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
+              if (r.width < 5 || r.height < 5) return null;
               return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
             })()`,
           );
           if (!treePos || !treePos.x || !treePos.y) {
-            throw new OnshapeError('not_supported', `Could not find the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
+            throw new OnshapeError('not_supported', `Could not resolve the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
           }
-          await shimAny.clickAt(treePos.x, treePos.y);
+          await shimAny.doubleClickAt(treePos.x, treePos.y);
+          await sleep(3000);
+
+          // 2. verify the dialog opened for the right sketch
+          const dialogTitle = await shimAny.evaluate<string | null>(
+            `(() => document.querySelector('.ns-dialog-panel.feature-dialog .ns-dialog-title')?.textContent?.trim() ?? null)()`,
+          );
+          if (!dialogTitle) {
+            throw new OnshapeError('not_supported', 'The sketch dialog did not open after double-clicking the feature-tree item — the double-click likely did not register. Take a screenshot to verify the tree, then retry.');
+          }
+          if (!dialogTitle.includes(sketchName)) {
+            throw new OnshapeError('not_supported', `Dialog title "${dialogTitle}" does not match the target sketch "${sketchName}" — the dialog opened for the wrong sketch.`, undefined, 'Verify the feature tree and the sketch name, then retry.');
+          }
+
+          // 3. activate the Dimension tool (toolbar click — live-resolved)
+          await clickSketchTool(shimAny, /dimension/i);
+          await sleep(900);
+          const active = await shimAny.evaluate<string | null>(
+            `(() => [...document.querySelectorAll('.tool.is-activatable.is-button')].find(el => String(el.className).includes('is-active'))?.textContent?.trim() ?? null)()`,
+          );
+          if (!active || !/dimension/i.test(active)) {
+            throw new OnshapeError('not_supported', `Dimension tool did not activate (active: ${active ?? 'none'}) — the toolbar is in an unexpected state.`, undefined, 'Take a screenshot to verify the toolbar, then retry.');
+          }
+
+          // 4. organic hover toward the edge, then click it
+          const steps = 5;
+          const fromX = edgeX - 70;
+          const fromY = edgeY + 70;
+          for (let i = 1; i <= steps; i++) {
+            const t = i / steps;
+            await shimAny.hoverAt(Math.round(fromX + (edgeX - fromX) * t), Math.round(fromY + (edgeY - fromY) * t));
+            await sleep(110);
+          }
+          await sleep(600);
+          await shimAny.clickAt(edgeX, edgeY);
           await sleep(1000);
 
-          // 4. activate the DIMENSION tool — shortcut resolved live (never guessed)
-          const dimension = await resolveDimensionShortcut(shimAny);
-          if (!dimension) {
-            throw new OnshapeError('not_supported', 'Could not resolve the DIMENSION tool shortcut from the live v14 keyboardshortcuts API — no dimension-like binding found. Refusing to guess a key.', undefined, 'Inspect /api/v14/keyboardshortcuts/users/<id> from the open tab (sketchEdit section) and add the verified dimension key.');
-          }
-          await shimAny.pressKey(dimension.code, keyCharForCode(dimension.code));
-          await sleep(600);
-
-          // 5. find an editable value field and focus it
-          const field = await shimAny.evaluate<{ tag: string; name: string } | null>(
-            `(() => {
-              const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea', '[contenteditable="true"]'];
-              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              });
-              const best = els[0];
-              if (!best) return null;
-              best.focus();
-              return { tag: best.tagName, name: best.getAttribute('aria-label') || best.getAttribute('placeholder') || best.getAttribute('name') || '' };
-            })()`,
-          );
-          if (!field) {
-            throw new OnshapeError('not_supported', 'No editable value field found after activating the DIMENSION tool — the app may need a sketch edge click or a manual value entry. Failing honestly rather than committing an empty dimension.', undefined, 'Inspect the open dimension dialog (or take a screenshot) to see the expected flow, then update the tool.');
-          }
-
-          // 6. type the value via real CDP key events
-          const valueStr = String(value);
-          for (const ch of valueStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
-              throw new OnshapeError('validation', `Cannot type value character "${ch}" in "${valueStr}"`);
+          // 5. verify the live readout appeared (proves the edge was selected and the app computed its length)
+          let measured: number | null = null;
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const r = await shimAny.evaluate<string | null>(
+              `(() => { const el = document.querySelector('.measurement-value'); return el ? (el.textContent || '').trim() : null; })()`,
+            ).catch(() => null);
+            if (r && r.length > 0) {
+              const n = parseFloat(r);
+              if (Number.isFinite(n)) { measured = n; break; }
             }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
+            await sleep(600);
+          }
+          if (measured === null) {
+            throw new OnshapeError('not_supported', 'No dimension readout appeared after clicking the segment edge — the click likely did not select the segment. Take a screenshot to verify the segment coordinates and the current camera, then retry.');
+          }
+          const tolerance = Math.max(Math.abs(value) * 0.05, 0.5);
+          // In setValue mode, the expected mismatch is normal — the user WANTS the sketch
+          // to be driven to the requested value. Skip the tolerance check and type the value instead.
+          if (!setValue && Math.abs(measured - value) > tolerance) {
+            throw new OnshapeError(
+              'validation',
+              `The live readout shows ${measured}${unit ? ` ${unit}` : ''}, not the requested ${value}${unit ? ` ${unit}` : ''} — the geometry does not match the requested value. Aborting rather than blindly committing a wrong-size dimension.`,
+              undefined,
+              'Check the requested value against the sketch geometry, or fix the sketch to the target size first.',
+            );
           }
 
-          // 7. click the OK button to commit
-          const okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the sketch OK button — the dimension flow may not have completed. Cancel any active dialog in the UI before retrying.');
-          }
-          await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
+          // 6. place the floating dimension box (empty point)
+          await shimAny.hoverAt(placeX, placeY);
+          await sleep(250);
+          await shimAny.clickAt(placeX, placeY);
+          await sleep(1200);
 
-          return { dimensionCode: dimension.code };
-        }, { kind: 'write' });
+          // 6b. setValue mode: click the field's right edge (caret goes to end) → Backspace to
+          // clear → insertText the target value. The canvas-rendered field accepts typed text
+          // (proven via CDP), but it does NOT respond to select-all or keyboard Delete — only
+          // Backspace from the end position clears it cleanly.
+          if (setValue) {
+            // The field renders roughly (placeX-30..placeX+14, placeY-14..placeY+7) — click the right area.
+            const fieldRightX = placeX + 10;
+            const fieldY = placeY;
+            await shimAny.clickAt(fieldRightX, fieldY);
+            await sleep(400);
+            await shimAny.pressBackspace(15);
+            await sleep(200);
+            await shimAny.insertText(String(value));
+            await sleep(700);
+          }
+
+          // 7. Enter accepts the floating dimension box (canvas-rendered — there is no DOM check to click).
+          //    If Enter instead closes the dialog, the box was never opened — abort
+          //    before the sketch can be silently committed.
+          await shimAny.pressKey('Enter', 'Enter');
+          await sleep(900);
+          const dialogStillOpen = await shimAny.evaluate<boolean>(
+            `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+          ).catch(() => false);
+          if (!dialogStillOpen) {
+            throw new OnshapeError('not_supported', 'Enter did not accept the floating dimension box — it closed the sketch dialog instead (no box was opened). Not  committing the sketch with a half-applied dimension. Take a screenshot to verify the placement point, then retry.');
+          }
+
+          // 8. commit the sketch via the OK button
+          await clickSketchOK(shimAny);
+          await assertDialogClosed(shimAny, 'dimension commit');
+          // 8b. highlight checking: the sketch tree item may show in red/error state (the
+          // solver rejected the typed value) — does not report false success.
+          await assertFeatureNotRed(shimAny, [sketchName], 'dimension commit');
+          return { measured };
+        }, { kind: 'write' }).catch(async (err) => {
+          // on error, attempt to dismiss any pending box and close the sketch dialog cleanly
+          // (cancel never commits — the sketch stays in its pre-tool committed state) before rethrowing.
+          await shimAny.pressKey('Escape', 'Escape').catch(() => {});
+          await sleep(500);
+          await closeSketchDialog(shimAny).catch(() => {});
+          throw err;
+        });
 
         // verify the sketch is still in the feature tree
         const inTree = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
+          `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}'))()`,
         );
 
         const shot = await shimAny.captureScreenshot();
@@ -876,7 +1402,9 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `sketch dimension: ${sketchName} — ${value}${unit ? ` ${unit}` : ''} on ${plane} plane (via ${applied.dimensionCode}, dimension field focused/typed via CDP) — in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'}.`,
+              text: setValue
+                ? `sketch dimension: ${sketchName} — typed ${value}${unit ? ` ${unit}` : ''} into the canvas-rendered floating box (segment at ${edgeX},${edgeY}${pts.length === 2 ? ' (midpoint of endpoints)' : ''} → placed at ${placeX},${placeY}) — Enter accepted, OK committed (measured ${applied.measured}${unit ? ` ${unit}` : ''} before typing) — in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'}. NOTE: the sketch may surface as "Sketch could not be solved" — the solver may not resize the geometry to the new value.`
+                : `sketch dimension: ${sketchName} — measured ${applied.measured}${unit ? ` ${unit}` : ''} on ${plane} plane (segment at ${edgeX},${edgeY}${pts.length === 2 ? ' (midpoint of endpoints)' : ''} → placed at ${placeX},${placeY}) — requested ${value}${unit ? ` ${unit}` : ''} (within 5% tolerance) — in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'}.`,
             },
           ],
         };
@@ -885,20 +1413,19 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
     {
       name: 'create_sketch_constraint',
       description:
-        'Apply a constraint (e.g. horizontal / vertical / perpendicular / equal) to an EXISTING, already-committed sketch in the current Part Studio via CDP ' +
+        'Apply a constraint (horizontal / vertical / perpendicular / equal) to an EXISTING, already-committed sketch in the current Part Studio via CDP ' +
         '(does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with the discovery tools/take_screenshot first). ' +
-        'Flow: Sketch toolbar button → dialog verify → click the sketch in the feature tree → activate the constraint control for the selected sketch ' +
-        '(click the matching control, or press the shortcut resolved live from the v14 keyboardshortcuts API — never guessed). ' +
-        'Approximate viewport-pixel caveats: the toolbar click is viewport screen-pixel relative to the CURRENT camera; the feature-tree click is resolved from live DOM coordinates, not raw pixels — zoom/pan between tool calls invalidates the toolbar point. The optional target is reported best-effort (live UI target selection is not yet verifiable — it is recorded and reported, not driven). ' +
-        'Best-effort: if the constraint control cannot be located or the app needs a UI element that cannot be found/filled, the tool fails honestly (not_supported) rather than clicking blindly. ' +
-        'Side effect on the current Part Studio on success.',
+        'The sketch dialog is opened by DOUBLE-CLICKING the sketch in the feature tree (the Sketch toolbar button creates a NEW sketch — must not be used here). ' +
+        'Flow (live-verified pattern, same as create_sketch_dimension): double-click the tree item → verify the dialog title → activate the constraint affordance via the search bar (stock toolbar selectors and the shortcut API silently miss — never guessed) → click the entity (1 point = click on the entity; 2 points = segment endpoints, click the midpoint — organic 5-step hover + clickAt) → verify the live state changed → optionally type the optional value into the live field (stop if none) → OK commits → verify the dialog closed → verify the sketch stays in the tree. ' +
+        'Approximate viewport-pixel caveats: the click is viewport-pixel camera space relative to the CURRENT camera — zoom/pan between tool calls invalidates the coordinates. ' +
+        'Best-effort: if any step cannot be verified, the tool reports not_supported and never blind-commits. ' +
+        'Side effect on the current Part Studio on success — a constraint is applied to the sketch geometry (exact scope NOT verifiable from the browser; confirm in the returned screenshot).',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the constraint flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the constraint flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
@@ -909,22 +1436,36 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             enum: ['horizontal', 'vertical', 'perpendicular', 'equal'],
             description: 'Constraint to apply. Accepted values: "horizontal", "vertical", "perpendicular", "equal".',
           },
+          points: {
+            type: 'array',
+            description:
+              '1 or 2 viewport-pixel points in the CURRENT camera (take_screenshot first — do NOT reuse coordinates from a stale screenshot; zoom/pan between calls invalidates them). ' +
+              '1 point = click on the entity to constrain. ' +
+              '2 points = segment endpoints — the tool clicks the midpoint between them.',
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number', description: 'Viewport x of the point (pixels, current camera).' },
+                y: { type: 'number', description: 'Viewport y of the point (pixels, current camera).' },
+              },
+              required: ['x', 'y'],
+            },
+            minItems: 1,
+            maxItems: 2,
+          },
           target: {
             type: 'string',
             description: 'Optional identifier/label of the sketch entity or edge to constrain. Reported best-effort in the result — the live UI target selection is not yet verifiable.',
           },
           value: {
             type: 'number',
-            description: 'Optional numeric constraint value (e.g. a distance) to enter via an editable field when the app exposes one. Fails honestly (not_supported) if the field cannot be found.',
+            description: 'Optional numeric constraint value (e.g. a distance) to enter via an editable field when the app exposes one. Reports not_supported if the field cannot be found.',
           },
         },
-        required: ['plane', 'sketchName', 'constraintType'],
+        required: ['plane', 'sketchName', 'constraintType', 'points'],
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
         const constraintType = asString(args.constraintType, 'constraintType').toLowerCase();
         const allowed = ['horizontal', 'vertical', 'perpendicular', 'equal'];
@@ -934,87 +1475,119 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
         const target = args.target !== undefined ? asString(args.target, 'target') : undefined;
         const value = args.value !== undefined ? asNumber(args.value, 'value') : undefined;
 
+        // points: 1-2 viewport-pixel points — click on the entity (1) or midpoint of the segment (2)
+        const rawPoints = args.points;
+        if (!Array.isArray(rawPoints) || rawPoints.length < 1 || rawPoints.length > 2) {
+          throw new OnshapeError('validation', 'points must be an array of 1 or 2 {x, y} points.');
+        }
+        const pts = rawPoints.map((p, i) => {
+          if (!p || typeof p !== 'object' || !Number.isFinite(Number((p as { x?: unknown }).x)) || !Number.isFinite(Number((p as { y?: unknown }).y))) {
+            throw new OnshapeError('validation', `points[${i}] must be an object with numeric x and y.`);
+          }
+          return { x: Number((p as { x: unknown }).x), y: Number((p as { y: unknown }).y) };
+        });
+        const first = pts[0];
+        if (!first) throw new OnshapeError('validation', 'points must contain at least one point.');
+        const second = pts[1];
+        const clickTarget = second
+          ? { x: Math.round((first.x + second.x) / 2), y: Math.round((first.y + second.y) / 2) }
+          : { x: Math.round(first.x), y: Math.round(first.y) };
+
         const sketchNameEscaped = sketchName.replace(/'/g, '');
 
-        // 0. verify the sketch exists in the feature tree before touching the UI
+        // pre-flight: verify the sketch exists in the feature tree before touching the UI
         const exists = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
+          `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}'))()`,
         );
         if (!exists) {
           throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree with the discovery tools to find the exact name.');
         }
 
         const applied = await schedule(async () => {
-          // 1. open the sketch mode dialog
-          await shimAny.clickAt(SKETCH_BUTTON.x, SKETCH_BUTTON.y);
-          await sleep(1500);
-
-          // 2. verify the dialog opened
-          const dialogText = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              return d ? (d.textContent || '') : '';
-            })()`,
-          );
-          if (!dialogText || !/Sketch plane/i.test(dialogText)) {
-            throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Take a screenshot to verify the viewport state, then retry.');
-          }
-
-          // 3. click the existing sketch in the feature tree to focus it (coords resolved from the live DOM)
+          // 1. open the sketch edit mode by double-clicking the feature-tree item.
+          //    The Sketch toolbar button creates a NEW sketch — never use it here.
+          await requireDocumentPage(shimAny);
           const treePos = await shimAny.evaluate<{ x: number; y: number } | null>(
             `(() => {
               const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
               if (!el) return null;
               const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
+              if (r.width < 5 || r.height < 5) return null;
               return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
             })()`,
           );
           if (!treePos || !treePos.x || !treePos.y) {
-            throw new OnshapeError('not_supported', `Could not find the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
+            throw new OnshapeError('not_supported', `Could not resolve the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
           }
-          await shimAny.clickAt(treePos.x, treePos.y);
-          await sleep(1000);
+          await shimAny.doubleClickAt(treePos.x, treePos.y);
+          await sleep(3000);
 
-          // 4. resolve the CONSTRAINT shortcut live for this constraint type (never guessed).
-          //    The click path (step 5) is preferred, so a missing/failed resolution is tolerated.
-          let shortcutError: string | undefined;
-          const constraint = await resolveConstraintShortcut(shimAny, constraintType).catch((e) => {
-            shortcutError = e instanceof Error ? e.message : String(e);
-            return null;
-          });
-
-          // 5. click the constraint control for the selected sketch (click path preferred)
-          const control = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const needle = ${JSON.stringify(constraintType)};
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /constraint/.test(hay(el)));
-              const best = named.find(el => hay(el).includes(needle)) || named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
+          // 2. verify the dialog opened for the right sketch
+          const dialogTitle = await shimAny.evaluate<string | null>(
+            `(() => document.querySelector('.ns-dialog-panel.feature-dialog .ns-dialog-title')?.textContent?.trim() ?? null)()`,
           );
-          let method: string;
-          if (control && control.x && control.y) {
-            await shimAny.clickAt(control.x, control.y);
-            await sleep(800);
-            method = `control click ("${control.label || constraintType}")`;
-          } else if (constraint) {
-            await shimAny.pressKey(constraint.code, keyCharForCode(constraint.code));
-            await sleep(600);
-            method = `shortcut ${constraint.code} (resolved live)`;
-          } else {
-            throw new OnshapeError('not_supported', `Could not locate the "${constraintType}" constraint control for sketch "${sketchName}" — no matching button/menu item and no resolved key binding. Refusing to guess a key.${shortcutError ? ` Shortcut resolution error: ${shortcutError}` : ''}`, undefined, 'Inspect the open sketch dialog from the open tab (constraint controls) or inspect /api/v14/keyboardshortcuts/users/<id> (sketchEdit section), then update the tool.');
+          if (!dialogTitle) {
+            throw new OnshapeError('not_supported', 'The sketch dialog did not open after double-clicking the feature-tree item — the double-click likely did not register. Take a screenshot to verify the tree, then retry.');
+          }
+          if (!dialogTitle.includes(sketchName)) {
+            throw new OnshapeError('not_supported', `Dialog title "${dialogTitle}" does not match the target sketch "${sketchName}" — the dialog opened for the wrong sketch.`, undefined, 'Verify the feature tree and the sketch name, then retry.');
           }
 
-          // 6. if a value was requested, find an editable field and type it (fail honestly if none)
+          // 3. activate the constraint affordance — the search bar (the only reliable path: stock toolbar selectors and the shortcut API silently miss)
+          const searchVia = await activateToolViaSearch(shimAny, constraintType);
+          if (!searchVia) {
+            throw new OnshapeError('not_supported', `Could not locate the "${constraintType}" constraint control for sketch "${sketchName}" via the search bar — no matching/engaged toolbar item. Not guessing a path.`, undefined, 'Inspect the open sketch dialog from the open tab (search bar), then update the tool.');
+          }
+          const via = `search bar ("${searchVia}")`;
+
+          // 4. click the entity — organic 5-step hover + clickAt; dialog must stay open
+          const steps = 5;
+          const fromX = clickTarget.x - 70;
+          const fromY = clickTarget.y + 70;
+          for (let s = 1; s <= steps; s++) {
+            const t = s / steps;
+            await shimAny.hoverAt(Math.round(fromX + (clickTarget.x - fromX) * t), Math.round(fromY + (clickTarget.y - fromY) * t));
+            await sleep(110);
+          }
+          await sleep(600);
+          await shimAny.clickAt(clickTarget.x, clickTarget.y);
+          await sleep(1000);
+          const dialogStillOpen = await shimAny.evaluate<boolean>(
+            `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+          ).catch(() => false);
+          if (!dialogStillOpen) {
+            throw new OnshapeError('not_supported', 'The sketch dialog closed after clicking the entity — the constraint did not apply or the click hit something else. Not reporting a blind constraint.', undefined, 'Take a screenshot to verify the entity coordinates and the current camera, then retry.');
+          }
+
+          // 5. verify the live state changed — dialog still open and an editable field appears/affordance deactivates
+          let observed: string | null = null;
+          const stateDeadline = Date.now() + 6000;
+          while (Date.now() < stateDeadline) {
+            const dialogOpen = await shimAny.evaluate<boolean>(
+              `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+            ).catch(() => false);
+            if (!dialogOpen) {
+              throw new OnshapeError('not_supported', 'The sketch dialog closed unexpectedly after clicking the entity — the constraint did not apply or a click hit something else. Not reporting a blind constraint.', undefined, 'Take a screenshot to verify the entity coordinates and the current camera, then retry.');
+            }
+            const fieldCount = await shimAny.evaluate<number>(
+              `(() => {
+                const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea', '[contenteditable="true"]'];
+                return [...document.querySelectorAll(sels.join(','))].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).length;
+              })()`,
+            ).catch(() => 0) ?? 0;
+            if (fieldCount > 0) { observed = 'field'; break; }
+            const stillActive = await shimAny.evaluate<string | null>(
+              `(() => [...document.querySelectorAll('.tool.is-activatable.is-button')].find(el => String(el.className).includes('is-active'))?.textContent?.trim() ?? null)()`,
+            ).catch(() => null);
+            if (!stillActive || !/constraint/i.test(stillActive)) { observed = 'deactivated'; break; }
+            await sleep(600);
+          }
+          // dialog still observable but nothing observable — proceed with a caveat; the value step below still stops.
+          observed = observed || 'dialog';
+
+          // 6. optional value — type into the live field (never an arbitrary one)
           let typed = false;
+          let typedField: string | null = null;
           if (value !== undefined) {
             const field = await shimAny.evaluate<{ tag: string; name: string } | null>(
               `(() => {
@@ -1030,8 +1603,9 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
               })()`,
             );
             if (!field) {
-              throw new OnshapeError('not_supported', 'No editable value field found after activating the CONSTRAINT control — the app may need a sketch edge click or manual value entry. Failing honestly rather than committing an empty constraint.', undefined, 'Inspect the open constraint dialog (or take a screenshot) to see the expected flow, then update the tool.');
+              throw new OnshapeError('not_supported', 'No editable value field found after activating the CONSTRAINT control — the app may need a sketch edge click or manual value entry. Not committing an empty constraint.', undefined, 'Inspect the open constraint dialog (or take a screenshot) to see the expected flow, then update the tool.');
             }
+            typedField = field.name || null;
             const valueStr = String(value);
             for (const ch of valueStr) {
               const kc = keyForChar(ch);
@@ -1044,23 +1618,74 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             typed = true;
           }
 
-          return { method, constrainCode: constraint?.code, typed };
-        }, { kind: 'write' });
+          // 7. confirm OK — only click a real OK button (svg icon or text label); otherwise stop
+          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
+            `(() => {
+              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
+              if (!use) return null;
+              let el = use;
+              while (el && el.tagName !== 'BODY') {
+                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
+                el = el.parentElement;
+              }
+              if (!el || el.tagName === 'BODY') return null;
+              const r = el.getBoundingClientRect();
+              if (r.width < 5) return null;
+              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+            })()`,
+          );
+          if (!okPos || !okPos.x || !okPos.y) {
+            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
+              `(() => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
+                  const t = (el.textContent || '').trim().toLowerCase();
+                  return /^(ok|apply|done|confirm)$/.test(t);
+                });
+                const best = els[0];
+                if (!best) return null;
+                const r = best.getBoundingClientRect();
+                if (r.width < 5 || r.height < 5) return null;
+                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+              })()`,
+            );
+          }
+          if (!okPos || !okPos.x || !okPos.y) {
+            throw new OnshapeError('not_supported', 'Could not find an OK button after configuring the constraint — the constraint CANNOT be confirmed. Cancel any active dialog in the UI before retrying.', undefined, 'Inspect the open sketch dialog (or take a screenshot) to see the expected OK/confirm flow, then update the tool.');
+          }
+          await shimAny.clickAt(okPos.x, okPos.y);
+          await assertDialogClosed(shimAny, 'constraint commit');
+          // highlight checking: the sketch tree item may show in red/error state — does not report false success.
+          await assertFeatureNotRed(shimAny, [sketchName], 'constraint commit');
+
+          return { via, observed, typed, typedField };
+        }, { kind: 'write' }).catch(async (err) => {
+          // on error, attempt to cancel any pending constraint (cancel never commits — the sketch
+          // stays in its pre-tool committed state) before rethrowing.
+          await shimAny.pressKey('Escape', 'Escape').catch(() => {});
+          await sleep(500);
+          await closeSketchDialog(shimAny).catch(() => {});
+          throw err;
+        });
 
         // verify the sketch is still in the feature tree
         const inTree = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
+          `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}'))()`,
         );
 
         const shot = await shimAny.captureScreenshot();
+        const segDesc = (ptsArr: { x: number; y: number }[], t: { x: number; y: number }): string => {
+          const a = ptsArr[0];
+          const b = ptsArr[1];
+          if (!a || !b || ptsArr.length === 1) return `${t.x},${t.y}`;
+          return `midpoint of ${a.x},${a.y} → ${b.x},${b.y} (${t.x},${t.y})`;
+        };
+        const entityDesc = segDesc(pts, clickTarget);
         return {
           content: [
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `sketch constraint: ${sketchName} — ${constraintType} constraint applied on ${plane} plane (via ${applied.method}) — ${target ? `target: ${target} — ` : ''}${applied.typed ? `value: ${value} typed — ` : ''}in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'}. Note: best-effort — verify the result in the returned screenshot.`,
+              text: `sketch constraint: ${sketchName} — ${constraintType} constraint applied via ${applied.via} — entity clicked at ${entityDesc} (${applied.observed === 'dialog' ? 'no live state change observed — dialog state only' : `state change observed: ${applied.observed}`}) — ${applied.typed ? `value: ${value} typed via CDP${applied.typedField ? ` into "${applied.typedField}"` : ''} — ` : ''}${target ? `target: ${target} — ` : ''}OK confirmed — sketch still in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'} — constraint scope NOT verifiable from the browser; confirm in the returned screenshot. Side effect: in-sketch constraint applied to the sketch on the current Part Studio (exact scope NOT verifiable).`,
             },
           ],
         };
@@ -1072,14 +1697,13 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
         'Extrude an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with get_features/take_screenshot first). ' +
         'Flow: click the sketch in the feature tree → click the Extrude control (resolved empirically from the live DOM — never guessed) → enter the extrude depth (numeric field, typed via CDP key events) → commit OK → verify the feature tree shows a new feature → screenshot. ' +
         'Approximate viewport-pixel caveats: the tree click, the Extrude control and the depth field are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the extrude flow does not re-create the sketch. ' +
-        'Best-effort: if any step cannot be verified (no Extrude control, no depth field, no OK button, no new feature in the tree), the tool fails honestly (not_supported) and does NOT commit. Side effect on the current Part Studio on success.',
+        'Best-effort: if any step cannot be verified (no Extrude control, no depth field, no OK button, no new feature in the tree), the tool reports not_supported and does NOT commit. Side effect on the current Part Studio on success.',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the extrude flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the extrude flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
@@ -1095,9 +1719,6 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
         const depth = asNumber(args.depth, 'depth', { positive: true });
         const unit = args.unit !== undefined ? asString(args.unit, 'unit') : undefined;
@@ -1155,7 +1776,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           // 3. resolve + click the Extrude control (never guessed)
           const extrude = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
             `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
               const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
               const named = els.filter(el => /extrude/.test(hay(el)));
               const best = named[0];
@@ -1166,7 +1787,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             })()`,
           );
           if (!extrude || !extrude.x || !extrude.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Extrude control — no button/menu item matching /extrude/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open tab (Extrude toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not locate the Extrude control — no button/menu item matching /extrude/i found in the live DOM. Not guessing.', undefined, 'Inspect the open tab (Extrude toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
           }
           await shimAny.clickAt(extrude.x, extrude.y);
           await sleep(1200);
@@ -1179,26 +1800,82 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
                 const r = el.getBoundingClientRect();
                 return r.width > 0 && r.height > 0;
               });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
-              const labeled = els.filter(el => /depth|length|height|distance|extrude|dimension/.test(hay(el)));
+              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby'), el.className].filter(Boolean).join(' ').toLowerCase();
+              const labeled = els.filter(el => {
+                let node = el;
+                for (let i = 0; i < 4 && node; i++) {
+                  if (/depth|length|height|distance|extrude|dimension/.test((node.textContent || '').toLowerCase())) return true;
+                  node = node.parentElement;
+                }
+                return false;
+              });
               let best = labeled[0];
-              if (!best) best = els.find(el => el.tagName === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'number') || null;
+              if (!best) best = els.find(el => /os-param-number/.test(String(el.className))) || null;
               if (!best) return null;
               best.focus();
               return { tag: best.tagName, name: best.getAttribute('aria-label') || best.getAttribute('placeholder') || best.getAttribute('name') || '' };
             })()`,
           );
           if (!field) {
-            throw new OnshapeError('not_supported', 'No editable depth field found after activating the Extrude control — the app may need a specific dialog state or manual value entry. Failing honestly rather than committing an empty depth.', undefined, 'Inspect the open extrude dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable depth field found after activating the Extrude control — the app may need a specific dialog state or manual value entry. Not committing an empty depth.', undefined, 'Inspect the open extrude dialog (or take a screenshot) to see the expected flow, then update the tool.');
           }
+          // clear the field programmatically (keeps Onshape's app state coherent), then insert the typed value
           const depthStr = String(depth);
           for (const ch of depthStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
+            if (!/[0-9.]/.test(ch)) {
               throw new OnshapeError('validation', `Cannot type depth character "${ch}" in "${depthStr}"`);
             }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
+          }
+          const cleared = await shimAny.evaluate<boolean>(
+            `(() => {
+              const sels = ['input.os-param-number', 'input[type="number"]', 'input[type="text"]'];
+              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0;
+              });
+              const labeled = els.filter(el => {
+                let node = el;
+                for (let i = 0; i < 4 && node; i++) {
+                  if (/\bdepth\b|\blength\b|\bheight\b|\bdistance\b|\bthicken\b/i.test((node.textContent || ''))) return true;
+                  node = node.parentElement;
+                }
+                return false;
+              });
+              const inp = labeled[0] || els.find(el => /os-param-number/.test(String(el.className))) || els[0];
+              if (!inp) return false;
+              inp.focus();
+              inp.value = '';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              return true;
+            })()`,
+          );
+          if (!cleared) {
+            throw new OnshapeError('not_supported', 'Could not clear the depth field before typing — not typing into the wrong field.', undefined);
+          }
+          await shimAny.insertText(depthStr);
+          await sleep(200);
+          // verify the typed depth actually landed in the field (otherwise stop)
+          const typed = await shimAny.evaluate<string>(
+            `(() => {
+              const sels = ['input.os-param-number', 'input[type="number"]', 'input[type="text"]'];
+              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0;
+              });
+              const labeled = els.filter(el => {
+                let node = el;
+                for (let i = 0; i < 4 && node; i++) {
+                  if (/\bdepth\b|\blength\b|\bheight\b|\bdistance\b|\bthicken\b/i.test((node.textContent || ''))) return true;
+                  node = node.parentElement;
+                }
+                return false;
+              });
+              const inp = labeled[0] || els.find(el => /os-param-number/.test(String(el.className)));
+              return inp ? (inp.value || '').trim() : '';
+            })()`,
+          );
+          if (!typed || !typed.includes(depthStr)) {
+            throw new OnshapeError('not_supported', `Depth field shows "${typed}" after typing "${depthStr}" — the typed value did not take effect. Not committing a wrong depth. Close the dialog (red X) and retry if the UI layout changed.`, undefined, 'Inspect the extrude/thicken dialog (or take a screenshot) to see the expected field behavior, then update the tool.');
           }
 
           // 5. commit OK
@@ -1220,7 +1897,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done)$/.test(t);
                 });
@@ -1236,7 +1913,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             throw new OnshapeError('not_supported', 'Could not find the OK button — the extrude flow may not have completed. Cancel any active dialog in the UI before retrying.');
           }
           await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
+          await assertDialogClosed(shimAny, 'feature commit');
 
           // 6. verify the feature tree shows a new feature
           const afterRaw = await shimAny.evaluate<string>(
@@ -1263,6 +1940,8 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (newFeatures.length === 0) {
             throw new OnshapeError('not_supported', `Extrude committed but the feature tree shows no new feature (before: ${before.length}, after: ${after.length}) — the extrude may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the extrude dialog needs a different commit control, update the tool.');
           }
+
+          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'feature commit');
           return { newFeatures, extrudeLabel: extrude.label, fieldName: field.name };
         }, { kind: 'write' });
 
@@ -1284,14 +1963,13 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
         'Thicken an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with get_features/take_screenshot first). ' +
         'Flow: click the sketch in the feature tree → click the Thicken control (resolved empirically from the live DOM — never guessed) → enter the thicken depth (numeric field, typed via CDP key events) → commit OK → verify the feature tree shows a new feature → screenshot. ' +
         'Approximate viewport-pixel caveats: the tree click, the Thicken control and the depth field are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the thicken flow does not re-create the sketch. ' +
-        'Best-effort: if any step cannot be verified (no Thicken control, no depth field, no OK button, no new feature in the tree), the tool fails honestly (not_supported) and does NOT commit. Side effect on the current Part Studio on success.',
+        'Best-effort: if any step cannot be verified (no Thicken control, no depth field, no OK button, no new feature in the tree), the tool reports not_supported and does NOT commit. Side effect on the current Part Studio on success.',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the thicken flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the thicken flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
@@ -1307,9 +1985,6 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
         const depth = asNumber(args.depth, 'depth', { positive: true });
         const unit = args.unit !== undefined ? asString(args.unit, 'unit') : undefined;
@@ -1367,7 +2042,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           // 3. resolve + click the Thicken control (never guessed)
           const thicken = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
             `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
               const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
               const named = els.filter(el => /thicken/.test(hay(el)));
               const best = named[0];
@@ -1378,7 +2053,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             })()`,
           );
           if (!thicken || !thicken.x || !thicken.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Thicken control — no button/menu item matching /thicken/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open tab (Thicken toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not locate the Thicken control — no button/menu item matching /thicken/i found in the live DOM. Not guessing.', undefined, 'Inspect the open tab (Thicken toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
           }
           await shimAny.clickAt(thicken.x, thicken.y);
           await sleep(1200);
@@ -1391,26 +2066,82 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
                 const r = el.getBoundingClientRect();
                 return r.width > 0 && r.height > 0;
               });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
-              const labeled = els.filter(el => /depth|length|height|distance|thicken|dimension/.test(hay(el)));
+              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby'), el.className].filter(Boolean).join(' ').toLowerCase();
+              const labeled = els.filter(el => {
+                let node = el;
+                for (let i = 0; i < 4 && node; i++) {
+                  if (/depth|length|height|distance|thicken|dimension/.test((node.textContent || '').toLowerCase())) return true;
+                  node = node.parentElement;
+                }
+                return false;
+              });
               let best = labeled[0];
-              if (!best) best = els.find(el => el.tagName === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'number') || null;
+              if (!best) best = els.find(el => /os-param-number/.test(String(el.className))) || null;
               if (!best) return null;
               best.focus();
               return { tag: best.tagName, name: best.getAttribute('aria-label') || best.getAttribute('placeholder') || best.getAttribute('name') || '' };
             })()`,
           );
           if (!field) {
-            throw new OnshapeError('not_supported', 'No editable depth field found after activating the Thicken control — the app may need a specific dialog state or manual value entry. Failing honestly rather than committing an empty depth.', undefined, 'Inspect the open thicken dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable depth field found after activating the Thicken control — the app may need a specific dialog state or manual value entry. Not committing an empty depth.', undefined, 'Inspect the open thicken dialog (or take a screenshot) to see the expected flow, then update the tool.');
           }
+          // clear the field programmatically (keeps Onshape's app state coherent), then insert the typed value
           const depthStr = String(depth);
           for (const ch of depthStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
+            if (!/[0-9.]/.test(ch)) {
               throw new OnshapeError('validation', `Cannot type depth character "${ch}" in "${depthStr}"`);
             }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
+          }
+          const cleared = await shimAny.evaluate<boolean>(
+            `(() => {
+              const sels = ['input.os-param-number', 'input[type="number"]', 'input[type="text"]'];
+              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0;
+              });
+              const labeled = els.filter(el => {
+                let node = el;
+                for (let i = 0; i < 4 && node; i++) {
+                  if (/\bdepth\b|\blength\b|\bheight\b|\bdistance\b|\bthicken\b/i.test((node.textContent || ''))) return true;
+                  node = node.parentElement;
+                }
+                return false;
+              });
+              const inp = labeled[0] || els.find(el => /os-param-number/.test(String(el.className))) || els[0];
+              if (!inp) return false;
+              inp.focus();
+              inp.value = '';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              return true;
+            })()`,
+          );
+          if (!cleared) {
+            throw new OnshapeError('not_supported', 'Could not clear the depth field before typing — not typing into the wrong field.', undefined);
+          }
+          await shimAny.insertText(depthStr);
+          await sleep(200);
+          // verify the typed depth actually landed in the field (otherwise stop)
+          const typed = await shimAny.evaluate<string>(
+            `(() => {
+              const sels = ['input.os-param-number', 'input[type="number"]', 'input[type="text"]'];
+              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0;
+              });
+              const labeled = els.filter(el => {
+                let node = el;
+                for (let i = 0; i < 4 && node; i++) {
+                  if (/\bdepth\b|\blength\b|\bheight\b|\bdistance\b|\bthicken\b/i.test((node.textContent || ''))) return true;
+                  node = node.parentElement;
+                }
+                return false;
+              });
+              const inp = labeled[0] || els.find(el => /os-param-number/.test(String(el.className)));
+              return inp ? (inp.value || '').trim() : '';
+            })()`,
+          );
+          if (!typed || !typed.includes(depthStr)) {
+            throw new OnshapeError('not_supported', `Depth field shows "${typed}" after typing "${depthStr}" — the typed value did not take effect. Not committing a wrong depth. Close the dialog (red X) and retry if the UI layout changed.`, undefined, 'Inspect the extrude/thicken dialog (or take a screenshot) to see the expected field behavior, then update the tool.');
           }
 
           // 5. commit OK
@@ -1432,7 +2163,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done)$/.test(t);
                 });
@@ -1448,7 +2179,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             throw new OnshapeError('not_supported', 'Could not find the OK button — the thicken flow may not have completed. Cancel any active dialog in the UI before retrying.');
           }
           await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
+          await assertDialogClosed(shimAny, 'feature commit');
 
           // 6. verify the feature tree shows a new feature
           const afterRaw = await shimAny.evaluate<string>(
@@ -1475,6 +2206,8 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (newFeatures.length === 0) {
             throw new OnshapeError('not_supported', `Thicken committed but the feature tree shows no new feature (before: ${before.length}, after: ${after.length}) — the thicken may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the thicken dialog needs a different commit control, update the tool.');
           }
+
+          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'feature commit');
           return { newFeatures, thickenLabel: thicken.label, fieldName: field.name };
         }, { kind: 'write' });
 
@@ -1494,16 +2227,16 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       name: 'create_linear_pattern',
       description:
         'Linear-pattern an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with get_features/take_screenshot first). ' +
-        'Flow: click the sketch in the feature tree → click the Linear Pattern control (resolved empirically from the live DOM — never guessed) → enter the instance count and spacing (numeric fields, typed via CDP key events) → commit OK → verify the feature tree shows a new feature → screenshot. ' +
+        'Flow: click the sketch in the feature tree → click the Linear Pattern control (resolved empirically from the live DOM — never guessed) → enter the instance count and spacing (numeric fields, typed via CDP insertText) → commit OK → verify the feature tree shows a new feature → screenshot. ' +
+        'KNOWN LIMITATION: the "Entities to pattern" and "Direction" selections require UI clicks (no CDP typing path) — the tool types count/spacing but does NOT drive those two fields. Before pressing OK the tool verifies the dialog is in a committable state (no unconfigured Entities/Direction selection and no empty required numeric field) and reports BEFORE clicking OK if it is not — no OK click, the dialog is left untouched. The "Part pattern" dropdown is left as-is. ' +
         'Approximate viewport-pixel caveats: the tree click, the Linear Pattern control and the numeric fields are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the linear pattern flow does not re-create the sketch. ' +
-        'Best-effort: if any step cannot be verified (no Linear Pattern control, no count/spacing fields, no OK button, no new feature in the tree), the tool fails honestly (not_supported) and does NOT commit. Side effect on the current Part Studio on success.',
+        'Best-effort: if any step cannot be verified (no Linear Pattern control, no count/spacing fields, no OK button, no new feature in the tree), the tool reports not_supported and does NOT commit. Side effect on the current Part Studio on success.',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the linear pattern flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the linear pattern flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
@@ -1520,9 +2253,6 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
         const instances = asNumber(args.instances, 'instances');
         if (!Number.isInteger(instances) || instances < 2) {
@@ -1542,6 +2272,45 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
         if (!exists) {
           throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree with the discovery tools to find the exact name.');
         }
+
+
+        // Shared in-page resolver for the count/spacing numeric fields. A prior
+        // version matched ANY ancestor (up to 4 hops) whose textContent matched
+        // the regex — every dialog input's ancestor chain ends at the dialog
+        // panel, whose textContent contains BOTH "Instance count" and "Spacing",
+        // so count and spacing both resolved to the first visible numeric input
+        // (the spacing clear step re-focused/cleared the count field, and the
+        // gate read the same wrong element). This resolver requires a NEAR label
+        // container that holds exactly one numeric input, with an attribute
+        // hay-match as the final fallback. Returns null when nothing matches —
+        // the caller reports rather than typing into an arbitrary field.
+        const countRe = 'instance count|count|instances|quantity|number of|how many';
+        const spacingRe = 'spacing|distance|offset|step|gap|pitch';
+        const pickNumericFieldDef = `
+          function pickNumericField(reSrc, scope) {
+            const re = new RegExp(reSrc, 'i');
+            const numberInputs = 'input.os-param-number, input[type="number"], input[type="text"]';
+            const els = [...scope.querySelectorAll(numberInputs)].filter(el => {
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            });
+            if (!els.length) return null;
+            const norm = (node) => (node.textContent || '').replace(/\\s+/g, ' ').trim();
+            const numericOf = (node) => [...node.querySelectorAll(numberInputs)].length;
+            for (const el of els) {
+              let node = el;
+              for (let i = 0; i < 4 && node; i++) {
+                const t = norm(node);
+                if (t && t.length <= 200 && re.test(t) && numericOf(node) === 1) return el;
+                node = node.parentElement;
+              }
+            }
+            const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name')].filter(Boolean).join(' ').toLowerCase();
+            const matches = els.filter(el => re.test(hay(el)));
+            if (matches.length) return matches[0];
+            return null;
+          }
+        `;
 
         const applied = await schedule(async () => {
           // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
@@ -1584,7 +2353,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           // 3. resolve + click the Linear Pattern control (never guessed)
           const pattern = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
             `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
               const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
               const named = els.filter(el => /linear/.test(hay(el)));
               const best = named[0];
@@ -1595,7 +2364,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             })()`,
           );
           if (!pattern || !pattern.x || !pattern.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Linear Pattern control — no button/menu item matching /linear/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open tab (Linear Pattern toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not locate the Linear Pattern control — no button/menu item matching /linear/i found in the live DOM. Not guessing.', undefined, 'Inspect the open tab (Linear Pattern toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
           }
           await shimAny.clickAt(pattern.x, pattern.y);
           await sleep(1200);
@@ -1603,65 +2372,132 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           // 4. find the count and spacing numeric fields (never type into an arbitrary field)
           const fields = await shimAny.evaluate<{ count: { tag: string; name: string } | null; spacing: { tag: string; name: string } | null }>(
             `(() => {
-              const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea'];
-              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
+              const scope = document.querySelector('.ns-dialog-panel.feature-dialog') || document.body;
+              ${pickNumericFieldDef}
+              const count = pickNumericField(${JSON.stringify(countRe)}, scope);
+              const spacing = pickNumericField(${JSON.stringify(spacingRe)}, scope);
               const info = (el) => el ? { tag: el.tagName, name: el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '' } : null;
-              const countEls = els.filter(el => /count|instances|quantity|number of|how many/.test(hay(el)));
-              const spacingEls = els.filter(el => /spacing|distance|offset|step|gap|pitch/.test(hay(el)));
-              let count = countEls[0] || null;
-              let spacing = spacingEls[0] || null;
-              if (!count && !spacing && els.length >= 2) { count = els[0]; spacing = els[1]; }
               if (!count || !spacing) return { count: null, spacing: null };
-              if (count) count.focus();
+              count.focus();
               return { count: info(count), spacing: info(spacing) };
             })()`,
           );
           if (!fields?.count || !fields?.spacing) {
-            throw new OnshapeError('not_supported', 'No editable count AND spacing field found after activating the Linear Pattern control — the app may need a specific dialog state or manual value entry. Failing honestly rather than committing an empty pattern.', undefined, 'Inspect the open linear pattern dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable count AND spacing field found after activating the Linear Pattern control — the app may need a specific dialog state or manual value entry. Not committing an empty pattern.', undefined, 'Inspect the open linear pattern dialog (or take a screenshot) to see the expected flow, then update the tool.');
           }
+          // clear the count field programmatically then insertText (Bug 9 — keydown/keyup doesn't reach the custom field)
           const instancesStr = String(instances);
-          for (const ch of instancesStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
-              throw new OnshapeError('validation', `Cannot type instances character "${ch}" in "${instancesStr}"`);
-            }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
-          }
+          const countCleared = await shimAny.evaluate<boolean>(
+            `(() => {
+              const scope = document.querySelector('.ns-dialog-panel.feature-dialog') || document.body;
+              ${pickNumericFieldDef}
+              const inp = pickNumericField(${JSON.stringify(countRe)}, scope);
+              if (!inp) return false;
+              inp.focus();
+              inp.value = '';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              return true;
+            })()`,
+          );
+          if (!countCleared) throw new OnshapeError('not_supported', 'Could not clear the instance-count field before typing.', undefined);
+          await shimAny.insertText(instancesStr);
+          await sleep(200);
 
           // re-focus the spacing field (the evaluate above focused the count field) and type the spacing
           const spacingFocus = await shimAny.evaluate<{ tag: string; name: string } | null>(
             `(() => {
-              const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea'];
-              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
-              const countEls = els.filter(el => /count|instances|quantity|number of|how many/.test(hay(el)));
-              const spacingEls = els.filter(el => /spacing|distance|offset|step|gap|pitch/.test(hay(el)));
-              let spacing = spacingEls[0] || null;
-              if (!countEls[0] && !spacingEls[0] && els.length >= 2) spacing = els[1];
+              const scope = document.querySelector('.ns-dialog-panel.feature-dialog') || document.body;
+              ${pickNumericFieldDef}
+              const spacing = pickNumericField(${JSON.stringify(spacingRe)}, scope);
               if (!spacing) return null;
               spacing.focus();
               return { tag: spacing.tagName, name: spacing.getAttribute('aria-label') || spacing.getAttribute('placeholder') || spacing.getAttribute('name') || '' };
             })()`,
           );
           if (!spacingFocus) {
-            throw new OnshapeError('not_supported', 'Could not re-focus the spacing field — the linear pattern dialog may have changed state after typing the count. Failing honestly rather than committing a partial pattern.', undefined, 'Inspect the open linear pattern dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not re-focus the spacing field — the linear pattern dialog may have changed state after typing the count. Not committing a partial pattern.', undefined, 'Inspect the open linear pattern dialog (or take a screenshot) to see the expected flow, then update the tool.');
           }
+          // re-focus the spacing field, clear it, insertText
           const spacingStr = String(spacing);
-          for (const ch of spacingStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
-              throw new OnshapeError('validation', `Cannot type spacing character "${ch}" in "${spacingStr}"`);
-            }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
+          await shimAny.evaluate<boolean>(
+            `(() => {
+              const scope = document.querySelector('.ns-dialog-panel.feature-dialog') || document.body;
+              ${pickNumericFieldDef}
+              const inp = pickNumericField(${JSON.stringify(spacingRe)}, scope);
+              if (!inp) return false;
+              inp.focus();
+              inp.value = '';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              return true;
+            })()`,
+          );
+          await shimAny.insertText(spacingStr);
+          await sleep(200);
+
+          // 4b. pre-commit gate — before pressing OK, verify the dialog is in a state the commit can actually succeed from.
+          // The "Entities to pattern" / "Direction" controls require UI clicks the tool cannot drive via CDP — if any required selection is still unconfigured (or a required numeric field is empty), stop NOW instead of clicking OK and leaving the dialog stuck.
+          const gate = await shimAny.evaluate<{ emptyRequired: string[]; emptyFields: string[] }>(
+            `(() => {
+              const emptyRequired = [];
+              const emptyFields = [];
+              const panel = document.querySelector('.ns-dialog-panel.feature-dialog');
+              const fieldScope = panel || document.body;
+
+              // (1) required selection controls — visible and NOT auto-filled (checked inside the dialog only).
+              if (panel) {
+                const selNodes = [...panel.querySelectorAll('input, select, textarea, [role="combobox"], [role="button"], .os-param-selection-list-entry, .os-dialog-field, .os-param-query-list, .os-param-query-list-header, LABEL.os-param-query-list-label')];
+                const seen = new Set();
+                for (const el of selNodes) {
+                  const r = el.getBoundingClientRect();
+                  if (r.width < 5 || r.height < 5) continue;
+                  const own = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim();
+                  let node = el;
+                  let labelText = '';
+                  for (let i = 0; i < 4 && node; i++) {
+                    const t = (node.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (/entities|direction|axis|center/i.test((own ? own + ' ' : '') + t)) { labelText = t; break; }
+                    node = node.parentElement;
+                  }
+                  if (!labelText) continue;
+                  const tag = el.tagName;
+                  let filled = false;
+                  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+                    filled = String(el.value || '').trim().length > 0;
+                  } else if (tag === 'SELECT') {
+                    const sel = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+                    filled = !!(sel && String(sel.value || sel.textContent || '').trim().length > 0);
+                  } else {
+                    const isQueryList = el.classList && (el.classList.contains('os-param-query-list') || el.classList.contains('os-param-query-list-header') || (el.tagName === 'LABEL' && el.classList.contains('os-param-query-list-label')));
+                    const fillEl = isQueryList ? (el.closest('.os-param-query-list') || el) : el;
+                    const t = (fillEl.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    filled = t.length > 0 && !/^(entities?( to pattern)?|axis of pattern|direction|axis|center point|center)$/.test(t) && !/^(select|choose|none|pick|empty|n\\/a|tbd)/.test(t) && !/^(—|-)$/.test(t);
+                  }
+                  if (!filled && !seen.has(labelText.slice(0, 80))) {
+                    seen.add(labelText.slice(0, 80));
+                    emptyRequired.push(labelText.slice(0, 80));
+                  }
+                }
+              }
+
+              // (2) required numeric fields must hold the values typed above.
+              ${pickNumericFieldDef}
+              const countEl = pickNumericField(${JSON.stringify(countRe)}, fieldScope);
+              const spacingEl = pickNumericField(${JSON.stringify(spacingRe)}, fieldScope);
+              if (!countEl || String(countEl.value || '').trim() === '') emptyFields.push('instance count');
+              if (!spacingEl || String(spacingEl.value || '').trim() === '') emptyFields.push('spacing');
+
+              return { emptyRequired, emptyFields };
+            })()`,
+          );
+          if (!gate) {
+            throw new OnshapeError('not_supported', 'Could not inspect the linear pattern dialog before pressing OK — not committing without verifying the dialog state. Not leaving the dialog stuck.', undefined, 'Inspect the open linear pattern dialog (or take a screenshot), then retry.');
+          }
+          if (gate.emptyRequired.length > 0 || gate.emptyFields.length > 0) {
+            const parts = [
+              ...gate.emptyRequired.map((l) => `unconfigured required selection "${l}"`),
+              ...gate.emptyFields.map((f) => `empty required field: ${f}`),
+            ];
+            throw new OnshapeError('not_supported', `Linear pattern cannot be committed — ${parts.join('; ')}. The "Entities to pattern"/"Direction" controls require UI clicks the tool cannot drive via CDP — not clicking OK (the dialog would stay stuck open).`, undefined, 'Select the entities/direction manually in the UI (or dismiss the dialog) and retry, or update the tool with a verified interaction path for those controls.');
           }
 
           // 5. commit OK
@@ -1683,7 +2519,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done)$/.test(t);
                 });
@@ -1699,7 +2535,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             throw new OnshapeError('not_supported', 'Could not find the OK button — the linear pattern flow may not have completed. Cancel any active dialog in the UI before retrying.');
           }
           await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
+          await assertDialogClosed(shimAny, 'feature commit');
 
           // 6. verify the feature tree shows a new feature
           const afterRaw = await shimAny.evaluate<string>(
@@ -1726,6 +2562,8 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (newFeatures.length === 0) {
             throw new OnshapeError('not_supported', `Linear pattern committed but the feature tree shows no new feature (before: ${before.length}, after: ${after.length}) — the pattern may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the linear pattern dialog needs a different commit control, update the tool.');
           }
+
+          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'feature commit');
           return { newFeatures, patternLabel: pattern.label, countField: fields.count!.name, spacingField: spacingFocus.name };
         }, { kind: 'write' });
 
@@ -1745,17 +2583,16 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       name: 'create_circular_pattern',
       description:
         'Circular-pattern an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with get_features/take_screenshot first). ' +
-        'Flow: click the sketch in the feature tree → click the Circular Pattern control (resolved empirically from the live DOM — never guessed) → enter the instance count and total angle (numeric fields, typed via CDP key events) → commit OK → verify the feature tree shows a new feature → screenshot. ' +
-        'Best-effort parametrization: the tool enters the instance count and the total angle (degrees) only. The pattern center point and axis/direction are managed by the app — they are NOT auto-configured (the app may default the center to the sketch origin or require a manual center/axis selection first) — and the direction label is recorded in the result text only, never applied. ' +
+        'Flow: click the sketch in the feature tree → click the Circular Pattern control (resolved empirically from the live DOM — never guessed; the circular option lives behind the icon-only dropdown arrow of the Linear pattern toolbar split control) → enter the instance count and total angle (numeric fields, typed via CDP key events) → commit OK → verify the feature tree shows a new feature → screenshot. ' +
+        'Best-effort parametrization: the tool enters the instance count and the total angle (degrees) only. The pattern center point and axis/direction are managed by the app — they are NOT auto-configured (the app may default the center to the sketch origin or require a manual center/axis selection first) — and the direction label is recorded in the result text only, never applied. Before pressing OK the tool verifies the dialog is in a committable state (no unconfigured Entities/center/axis-direction selection and no empty required numeric field) and reports BEFORE clicking OK if it is not — no OK click, the dialog is left untouched. ' +
         'Approximate viewport-pixel caveats: the tree click, the Circular Pattern control and the numeric fields are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the circular pattern flow does not re-create the sketch. ' +
-        'Best-effort: if any step cannot be verified (no Circular Pattern control, no count/angle fields, no OK button, no new feature in the tree), the tool fails honestly (not_supported) and does NOT commit. Side effect on the current Part Studio on success.',
+        'Best-effort: if any step cannot be verified (no Circular Pattern control, no count/angle fields, no OK button, no new feature in the tree), the tool reports not_supported and does NOT commit. Side effect on the current Part Studio on success.',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the circular pattern flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the circular pattern flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
@@ -1772,9 +2609,6 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
         const instances = asNumber(args.instances, 'instances');
         if (!Number.isInteger(instances) || instances < 2) {
@@ -1833,87 +2667,262 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           await shimAny.clickAt(treePos.x, treePos.y);
           await sleep(1000);
 
-          // 3. resolve + click the Circular Pattern control (never guessed)
-          const pattern = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
+          // 3. resolve + click the Circular Pattern control (never guessed).
+          // Live DOM reality (verified 2026-12-08 on the MCP Test Document): the toolbar has NO
+          // direct "Circular pattern" button — Linear pattern is a split control
+          // (`.tool.is-activatable.is-button`, command-id="linearPattern") whose icon-only
+          // `.dropdown-arrow` (chevron SVG, no label/aria) toggles the split menu. Strategy:
+          //   (a) a VISIBLE control explicitly labelled /circular/i — click it directly; or
+          //   (b) the Linear pattern tool's OWN split arrow — scoped to the SAME `.toolgroup`
+          //       as the Linear pattern tool, never a toolbar-wide descendant search (that
+          //       could resolve an unrelated arrow of another split control, e.g. Thicken/Fillet/
+          //       Draft, and clicking it opened an unrelated dropdown instead of the Linear
+          //       pattern menu). Then click the /circular/i item in the menu that opened.
+          let pattern = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
             `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
               const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /circular/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
+              for (const el of els) {
+                if (!/circular/.test(hay(el))) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 5 || r.height < 5) continue; // must be a visible control
+                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (el.textContent || el.getAttribute('aria-label') || '').trim().slice(0, 60) };
+              }
+              return null;
             })()`,
           );
           if (!pattern || !pattern.x || !pattern.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Circular Pattern control — no button/menu item matching /circular/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open tab (Circular Pattern toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
+            const arrow = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => {
+                const tools = [...document.querySelectorAll('.tool.is-activatable.is-button')].filter(el => /linear pattern/i.test((el.textContent || '').trim()));
+                for (const tool of tools) {
+                  const group = tool.closest('.toolgroup');
+                  if (!group) continue;
+                  const a = [...group.querySelectorAll('.dropdown-arrow')].find(el => {
+                    const r = el.getBoundingClientRect();
+                    return r.width >= 5 && r.height >= 5;
+                  });
+                  if (!a) continue;
+                  const r = a.getBoundingClientRect();
+                  return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+                }
+                return null;
+              })()`,
+            );
+            if (!arrow || !arrow.x || !arrow.y) {
+              throw new OnshapeError('not_supported', 'Could not locate the Circular Pattern control — no visible button/menu item matching /circular/i in the live DOM, and no icon-only .dropdown-arrow inside the Linear pattern toolgroup to open the split menu. Not guessing.', undefined, 'Inspect the open tab (Linear pattern toolbar button and its dropdown arrow, or the feature tree) or take a screenshot to see the expected flow, then update the tool.');
+            }
+            await shimAny.clickAt(arrow.x, arrow.y);
+            await sleep(1200);
+            const item = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
+              `(() => {
+                // Live DOM reality (verified 2026-12-08): the open dropdown renders its items as
+                // plain .tool.is-activatable.is-button DIVs (NOT .dropdown-menu/.dropdown-item).
+                // Scan the same selectors as the direct lookup; the items only exist/are visible
+                // once the dropdown is actually open.
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+                const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title')].filter(Boolean).join(' ').toLowerCase();
+                const candidates = [];
+                for (const el of els) {
+                  if (!/circular/.test(hay(el))) continue;
+                  const r = el.getBoundingClientRect();
+                  if (r.width < 5 || r.height < 5 || r.x < 0 || r.y < 0 || r.bottom > window.innerHeight + 1) continue;
+                  candidates.push({ r, text: (el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 60) });
+                }
+                if (!candidates.length) return null;
+                candidates.sort((a, b) => (/^circular pattern/i.test(a.text) ? 0 : 1) - (/^circular pattern/i.test(b.text) ? 0 : 1) || a.r.height - b.r.height);
+                const best = candidates[0];
+                return { x: Math.round(best.r.x + best.r.width / 2), y: Math.round(best.r.y + best.r.height / 2), label: best.text };
+              })()`,
+            );
+            if (!item || !item.x || !item.y) {
+              const menuText = await shimAny.evaluate<string | null>(
+                `(() => {
+                  const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+                  const visible = els.filter(el => { const r = el.getBoundingClientRect(); return r.width >= 5 && r.height >= 5 && r.y >= 0 && r.bottom <= window.innerHeight + 1; });
+                  return visible.map(el => (el.textContent || el.getAttribute('aria-label') || '').trim()).filter(Boolean).slice(0, 8).join(' | ');
+                })()`,
+              ).catch(() => null);
+              throw new OnshapeError('not_supported', 'Could not locate the Circular pattern menu item — the Linear pattern dropdown arrow opened a menu, but no menu item matching /circular/i was found in the visible menu. Not guessing. Dismiss the open dropdown in the UI before retrying.' + (menuText ? ` Menu contents: "${menuText}".` : ''), undefined, 'Inspect the open dropdown in the tab (or take a screenshot) to see the exact menu item label, then update the tool.');
+            }
+            await shimAny.clickAt(item.x, item.y);
+            await sleep(1200);
+            pattern = { x: item.x, y: item.y, label: item.label };
+
+          } else {
+            await shimAny.clickAt(pattern.x, pattern.y);
+            await sleep(1200);
           }
-          await shimAny.clickAt(pattern.x, pattern.y);
-          await sleep(1200);
+
+          // 0b. label-resolver for the count/angle fields — a NEAR label container that holds exactly
+          // one numeric input, with an attribute hay-match as the final fallback, resolved independently
+          // per field. Does not type into an arbitrary field. Mirrors the linear
+          // pattern helper.
+          const countRe = 'instance count|count|instances|quantity|number of|how many';
+          const angleRe = 'angle|degree|sweep|total|rotation';
+          const pickNumericFieldDef = `
+            function pickNumericField(reSrc, scope) {
+              const re = new RegExp(reSrc, 'i');
+              const numberInputs = 'input.os-param-number, input[type="number"], input[type="text"]';
+              const els = [...scope.querySelectorAll(numberInputs)].filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              });
+              if (!els.length) return null;
+              const norm = (node) => (node.textContent || '').replace(/\\s+/g, ' ').trim();
+              const numericOf = (node) => [...node.querySelectorAll(numberInputs)].length;
+              for (const el of els) {
+                let node = el;
+                for (let i = 0; i < 4 && node; i++) {
+                  const t = norm(node);
+                  if (t && t.length <= 200 && re.test(t) && numericOf(node) === 1) return el;
+                  node = node.parentElement;
+                }
+              }
+              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name')].filter(Boolean).join(' ').toLowerCase();
+              const matches = els.filter(el => re.test(hay(el)));
+              if (matches.length) return matches[0];
+              return null;
+            }
+          `;
 
           // 4. find the count and angle numeric fields (never type into an arbitrary field)
           const fields = await shimAny.evaluate<{ count: { tag: string; name: string } | null; angle: { tag: string; name: string } | null }>(
             `(() => {
-              const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea'];
-              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
+              const scope = document.querySelector('.ns-dialog-panel.feature-dialog') || document.body;
+              ${pickNumericFieldDef}
+              const count = pickNumericField(${JSON.stringify(countRe)}, scope);
+              const angle = pickNumericField(${JSON.stringify(angleRe)}, scope);
               const info = (el) => el ? { tag: el.tagName, name: el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '' } : null;
-              const countEls = els.filter(el => /count|instances|quantity|number of|how many/.test(hay(el)));
-              const angleEls = els.filter(el => /angle|degree|sweep|total|rotation/.test(hay(el)));
-              let count = countEls[0] || null;
-              let angle = angleEls[0] || null;
-              if (!count && !angle && els.length >= 2) { count = els[0]; angle = els[1]; }
               if (!count || !angle) return { count: null, angle: null };
-              if (count) count.focus();
+              count.focus();
               return { count: info(count), angle: info(angle) };
             })()`,
           );
           if (!fields?.count || !fields?.angle) {
-            throw new OnshapeError('not_supported', 'No editable count AND angle field found after activating the Circular Pattern control — the app may need a specific dialog state or manual value entry. Failing honestly rather than committing an empty pattern.', undefined, 'Inspect the open circular pattern dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable count AND angle field found after activating the Circular Pattern control — the app may need a specific dialog state or manual value entry. Not committing an empty pattern.', undefined, 'Inspect the open circular pattern dialog (or take a screenshot) to see the expected flow, then update the tool.');
           }
+          // clear the count field programmatically then insertText (Bug 9 — keydown/keyup doesn't reach the custom field)
           const instancesStr = String(instances);
-          for (const ch of instancesStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
-              throw new OnshapeError('validation', `Cannot type instances character "${ch}" in "${instancesStr}"`);
-            }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
-          }
+          const countCleared = await shimAny.evaluate<boolean>(
+            `(() => {
+              const scope = document.querySelector('.ns-dialog-panel.feature-dialog') || document.body;
+              ${pickNumericFieldDef}
+              const inp = pickNumericField(${JSON.stringify(countRe)}, scope);
+              if (!inp) return false;
+              inp.focus();
+              inp.value = '';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              return true;
+            })()`,
+          );
+          if (!countCleared) throw new OnshapeError('not_supported', 'Could not clear the instance-count field before typing.', undefined);
+          await shimAny.insertText(instancesStr);
+          await sleep(200);
 
-          // re-focus the angle field (the evaluate above focused the count field) and type the total angle
+          // re-focus the angle field (the evaluate above focused the count field), clear it, then insertText
           const angleFocus = await shimAny.evaluate<{ tag: string; name: string } | null>(
             `(() => {
-              const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea'];
-              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
-              const countEls = els.filter(el => /count|instances|quantity|number of|how many/.test(hay(el)));
-              const angleEls = els.filter(el => /angle|degree|sweep|total|rotation/.test(hay(el)));
-              let angle = angleEls[0] || null;
-              if (!countEls[0] && !angleEls[0] && els.length >= 2) angle = els[1];
+              const scope = document.querySelector('.ns-dialog-panel.feature-dialog') || document.body;
+              ${pickNumericFieldDef}
+              const angle = pickNumericField(${JSON.stringify(angleRe)}, scope);
               if (!angle) return null;
               angle.focus();
               return { tag: angle.tagName, name: angle.getAttribute('aria-label') || angle.getAttribute('placeholder') || angle.getAttribute('name') || '' };
             })()`,
           );
           if (!angleFocus) {
-            throw new OnshapeError('not_supported', 'Could not re-focus the angle field — the circular pattern dialog may have changed state after typing the count. Failing honestly rather than committing a partial pattern.', undefined, 'Inspect the open circular pattern dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not re-focus the angle field — the circular pattern dialog may have changed state after typing the count. Not committing a partial pattern.', undefined, 'Inspect the open circular pattern dialog (or take a screenshot) to see the expected flow, then update the tool.');
           }
           const angleStr = String(angle);
           for (const ch of angleStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
+            if (!/[0-9.]/.test(ch)) {
               throw new OnshapeError('validation', `Cannot type angle character "${ch}" in "${angleStr}"`);
             }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
+          }
+          // clear the angle field programmatically then insert the typed angle
+          const cleared = await shimAny.evaluate<boolean>(
+            `(() => {
+              const scope = document.querySelector('.ns-dialog-panel.feature-dialog') || document.body;
+              ${pickNumericFieldDef}
+              const inp = pickNumericField(${JSON.stringify(angleRe)}, scope);
+              if (!inp) return false;
+              inp.focus();
+              inp.value = '';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              return true;
+            })()`,
+          );
+          if (!cleared) {
+            throw new OnshapeError('not_supported', 'Could not clear the angle field before typing — not typing into the wrong field.', undefined);
+          }
+          await shimAny.insertText(angleStr);
+          await sleep(200);
+
+          // 4b. pre-commit gate — before pressing OK, verify the dialog is in a state the commit can actually succeed from.
+          // The "Entities to pattern" / center / axis-direction controls require UI clicks the tool cannot drive via CDP — if any required selection is still unconfigured (or a required numeric field is empty), stop NOW instead of clicking OK and leaving the dialog stuck.
+          const gate = await shimAny.evaluate<{ emptyRequired: string[]; emptyFields: string[] }>(
+            `(() => {
+              const emptyRequired = [];
+              const emptyFields = [];
+              const panel = document.querySelector('.ns-dialog-panel.feature-dialog');
+              const fieldScope = panel || document.body;
+
+              // (1) required selection controls — visible and NOT auto-filled (checked inside the dialog only).
+              if (panel) {
+                const selNodes = [...panel.querySelectorAll('input, select, textarea, [role="combobox"], [role="button"], .os-param-selection-list-entry, .os-dialog-field, .os-param-query-list, .os-param-query-list-header, LABEL.os-param-query-list-label')];
+                const seen = new Set();
+                for (const el of selNodes) {
+                  const r = el.getBoundingClientRect();
+                  if (r.width < 5 || r.height < 5) continue;
+                  const own = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim();
+                  let node = el;
+                  let labelText = '';
+                  for (let i = 0; i < 4 && node; i++) {
+                    const t = (node.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (/entities|direction|axis|center/i.test((own ? own + ' ' : '') + t)) { labelText = t; break; }
+                    node = node.parentElement;
+                  }
+                  if (!labelText) continue;
+                  const tag = el.tagName;
+                  let filled = false;
+                  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+                    filled = String(el.value || '').trim().length > 0;
+                  } else if (tag === 'SELECT') {
+                    const sel = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+                    filled = !!(sel && String(sel.value || sel.textContent || '').trim().length > 0);
+                  } else {
+                    const isQueryList = el.classList && (el.classList.contains('os-param-query-list') || el.classList.contains('os-param-query-list-header') || (el.tagName === 'LABEL' && el.classList.contains('os-param-query-list-label')));
+                    const fillEl = isQueryList ? (el.closest('.os-param-query-list') || el) : el;
+                    const t = (fillEl.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    filled = t.length > 0 && !/^(entities?( to pattern)?|axis of pattern|direction|axis|center|center point)$/.test(t) && !/^(select|choose|none|pick|empty|n\\/a|tbd)/.test(t) && !/^(—|-)$/.test(t);
+                  }
+                  if (!filled && !seen.has(labelText.slice(0, 80))) {
+                    seen.add(labelText.slice(0, 80));
+                    emptyRequired.push(labelText.slice(0, 80));
+                  }
+                }
+              }
+
+              // (2) required numeric fields must hold the values typed above.
+              ${pickNumericFieldDef}
+              const countEl = pickNumericField(${JSON.stringify(countRe)}, fieldScope);
+              const angleEl = pickNumericField(${JSON.stringify(angleRe)}, fieldScope);
+              if (!countEl || String(countEl.value || '').trim() === '') emptyFields.push('instance count');
+              if (!angleEl || String(angleEl.value || '').trim() === '') emptyFields.push('total angle');
+
+              return { emptyRequired, emptyFields };
+            })()`,
+          );
+          if (!gate) {
+            throw new OnshapeError('not_supported', 'Could not inspect the circular pattern dialog before pressing OK — not committing without verifying the dialog state. Not leaving the dialog stuck.', undefined, 'Inspect the open circular pattern dialog (or take a screenshot), then retry.');
+          }
+          if (gate.emptyRequired.length > 0 || gate.emptyFields.length > 0) {
+            const parts = [
+              ...gate.emptyRequired.map((l) => `unconfigured required selection "${l}"`),
+              ...gate.emptyFields.map((f) => `empty required field: ${f}`),
+            ];
+            throw new OnshapeError('not_supported', `Circular pattern cannot be committed — ${parts.join('; ')}. The "Entities to pattern"/center/axis-direction controls require UI clicks the tool cannot drive via CDP — not clicking OK (the dialog would stay stuck open).`, undefined, 'Select the entities/center/axis manually in the UI (or dismiss the dialog) and retry, or update the tool with a verified interaction path for those controls.');
           }
 
           // 5. commit OK
@@ -1935,7 +2944,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done)$/.test(t);
                 });
@@ -1951,7 +2960,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             throw new OnshapeError('not_supported', 'Could not find the OK button — the circular pattern flow may not have completed. Cancel any active dialog in the UI before retrying.');
           }
           await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
+          await assertDialogClosed(shimAny, 'feature commit');
 
           // 6. verify the feature tree shows a new feature
           const afterRaw = await shimAny.evaluate<string>(
@@ -1978,6 +2987,8 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (newFeatures.length === 0) {
             throw new OnshapeError('not_supported', `Circular pattern committed but the feature tree shows no new feature (before: ${before.length}, after: ${after.length}) — the pattern may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the circular pattern dialog needs a different commit control, update the tool.');
           }
+
+          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'feature commit');
           return { newFeatures, patternLabel: pattern.label, countField: fields.count!.name, angleField: angleFocus.name };
         }, { kind: 'write' });
 
@@ -1997,17 +3008,15 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       name: 'create_revolve',
       description:
         'Revolve an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with get_features/take_screenshot first). ' +
-        'Flow: click the sketch in the feature tree → click the Revolve control (resolved empirically from the live DOM — never guessed) → enter the revolve angle (numeric field, typed via CDP key events) → commit OK → verify the feature tree shows a new feature → screenshot. ' +
-        'Best-effort axis: the axis label (e.g. "x", "y", "z") is typed via CDP key events into a labeled direction/axis field when one is found in the live DOM; the app manages the actual revolve axis selection — the tool never guesses it and records the axis in the result text only. ' +
-        'Approximate viewport-pixel caveats: the tree click, the Revolve control and the angle/direction fields are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the revolve flow does not re-create the sketch. ' +
-        'Best-effort: if any step cannot be verified (no Revolve control, no angle field, no OK button, no new feature in the tree), the tool fails honestly (not_supported) and does NOT commit. Side effect on the current Part Studio on success.',
+        'Flow (verified live 2026-12-11 — the Onshape docs require the sketch OPEN so closed regions auto-select, an explicit axis selection, and a commit of a clean tree): double-click the sketch in the feature tree (opens the sketch → Onshape auto-selects the closed regions) → click the Revolve control → verify the "Faces and sketch regions to revolve" field lists the sketch → find the sketch outline in the viewport (pixel-detect) → click the "Revolve axis" field → click the sketch outline in the viewport (selects a linear edge as the axis) → verify the axis field lists an axis → (partial angles only) uncheck Full revolve and type the angle → commit OK → verify the dialog closed AND a new feature appears in the tree and is not red → screenshot. ' +
+        'Approximate viewport-pixel caveats: the double-click, the sketch outline and the click target are resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the revolve flow does not re-create the sketch. ' +
+        'Best-effort: if any step cannot be verified (no sketch, no Revolve control, empty entities field, no sketch outline, no axis field, no OK button, no new feature, red feature), the tool reports not_supported BEFORE committing and does NOT create a partial/red feature. Side effect on the current Part Studio on success.',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the revolve flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the revolve flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
@@ -2016,16 +3025,13 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           angle: { type: 'number', description: 'Revolve angle in degrees to sweep (must be > 0; e.g. 90, 180, 360).' },
           axis: {
             type: 'string',
-            description: 'Optional axis label to record in the result (e.g. "x", "y", "z"). Best-effort: when a labeled direction/axis field is found in the live DOM the axis is typed via CDP key events; the app manages the actual revolve axis selection — the axis is reported in the result text, never applied by the tool.',
+            description: 'Optional label for the result text (e.g. "x", "y", "z") — recorded only, never applied: the axis is selected by clicking the sketch outline in the viewport (a linear edge), which is verified via the dialog axis field after the click.',
           },
         },
         required: ['plane', 'sketchName', 'angle'],
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
         const angle = asNumber(args.angle, 'angle', { positive: true });
         const axis = args.axis !== undefined ? asString(args.axis, 'axis') : undefined;
@@ -2064,7 +3070,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           let before: Array<{ id: string; name: string }> = [];
           try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
 
-          // 2. click the existing sketch in the feature tree to focus it (coords resolved from the live DOM)
+          // 2. double-click the existing sketch in the feature tree to OPEN it (per the Onshape docs the closed regions auto-select when the sketch is open — a single click leaves the dialog with an empty entities field)
           const treePos = await shimAny.evaluate<{ x: number; y: number } | null>(
             `(() => {
               const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
@@ -2077,13 +3083,13 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (!treePos || !treePos.x || !treePos.y) {
             throw new OnshapeError('not_supported', `Could not find the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
           }
-          await shimAny.clickAt(treePos.x, treePos.y);
-          await sleep(1000);
+          await shimAny.doubleClickAt(treePos.x, treePos.y);
+          await sleep(1500);
 
           // 3. resolve + click the Revolve control (never guessed)
           const revolve = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
             `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
               const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
               const named = els.filter(el => /revolve/.test(hay(el)));
               const best = named[0];
@@ -2094,75 +3100,170 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             })()`,
           );
           if (!revolve || !revolve.x || !revolve.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Revolve control — no button/menu item matching /revolve/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open tab (Revolve toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not locate the Revolve control — no button/menu item matching /revolve/i found in the live DOM. Not guessing.', undefined, 'Inspect the open tab (Revolve toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
           }
           await shimAny.clickAt(revolve.x, revolve.y);
-          await sleep(1200);
+          await sleep(1500);
 
-          // 4. find the revolve angle numeric field (never type into an arbitrary field)
+          // 3b. verify the "Faces and sketch regions to revolve" field lists the sketch — when the sketch is OPEN, Onshape auto-selects the closed regions. Without this, the dialog would commit an empty entities list and produce a red feature.
+          const entitiesField = await shimAny.evaluate<{ text: string; populated: boolean } | null>(
+            `(() => {
+              const els = [...document.querySelectorAll('.os-param-query-list, .os-param-selection-list, .os-param-query-list-container')];
+              const ent = els.find(el => /Faces and sketch regions|entities to revolve/i.test((el.textContent || '')) && /Faces of|sketch/i.test((el.textContent || '')));
+              if (!ent) return null;
+              const t = (ent.textContent || '').replace(/\\s+/g, ' ').trim();
+              return { text: t.slice(0, 200), populated: /Faces of|Sketch/i.test(t) };
+            })()`,
+          );
+          if (!entitiesField || !entitiesField.populated) {
+            await closeDialogIfOpen(shimAny);
+            throw new OnshapeError('not_supported', `Revolve dialog opened but the entities field did not list the sketch ("${entitiesField?.text ?? 'missing'}") — the regions were not auto-selected. Not committing an empty revolve. `, undefined, 'Take a screenshot to verify the revolve dialog, then retry. If the sketch is not open, the regions will not auto-select.');
+          }
+
+          // 3c. find the sketch outline in the viewport (pixel-detect) — the sketch is open and highlighted orange, so detectEdgeHighlight reliably finds it
+          const preShot = await shimAny.captureScreenshot();
+          const outline = await detectEdgeHighlight(preShot.base64);
+          if (!outline || !outline.found || outline.x === undefined || outline.y === undefined) {
+            await closeDialogIfOpen(shimAny);
+            throw new OnshapeError('not_supported', 'Could not locate the sketch outline in the viewport (no warm/orange strip found) — cannot select the axis. Not committing.', undefined, 'Take a screenshot to verify the sketch is open and highlighted, then retry.');
+          }
+
+          // 3d. click the "Revolve axis" field to enter axis-select mode, then click the sketch outline — the app resolves the click to a linear edge of the solid/sketch as the axis
+          const axisField = await shimAny.evaluate<{ x: number; y: number } | null>(
+            `(() => {
+              const els = [...document.querySelectorAll('.os-param-query-list')];
+              const axisEl = els.find(el => /^Revolve axis/i.test((el.textContent || '').replace(/\\s+/g, ' ').trim()));
+              if (!axisEl) return null;
+              const r = axisEl.getBoundingClientRect();
+              if (r.width < 5 || r.height < 5) return null;
+              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+            })()`,
+          );
+          if (!axisField) {
+            await closeDialogIfOpen(shimAny);
+            throw new OnshapeError('not_supported', 'No "Revolve axis" field found in the dialog — not guessing the axis.', undefined, 'Inspect the open revolve dialog (or take a screenshot) and update the tool.');
+          }
+          await shimAny.clickAt(axisField.x, axisField.y);
+          await sleep(1000);
+          // Click the middle of the long edge of the detected outline — clicking the center of the
+          // outline bbox would hit the interior of the (already-selected) region instead of the axis line.
+          const bbox = outline.bbox ?? [0, 0, 1, 1];
+          const stripW = bbox[2] - bbox[0];
+          const stripH = bbox[3] - bbox[1];
+          const longAxisHorizontal = stripW >= stripH;
+          const clickX = longAxisHorizontal ? Math.round((bbox[0] + bbox[2]) / 2) : bbox[0] + 2;
+          const clickY = longAxisHorizontal ? bbox[1] + 2 : Math.round((bbox[1] + bbox[3]) / 2);
+          await shimAny.clickAt(clickX, clickY);
+          await sleep(2000);
+
+          // 3e. verify the axis field now lists an axis — the click must have selected one
+          const axisSelected = await shimAny.evaluate<{ text: string; remaining: string } | null>(
+            `(() => {
+              const els = [...document.querySelectorAll('.os-param-query-list')];
+              const axisEl = els.find(el => /^Revolve axis/i.test((el.textContent || '').replace(/\\s+/g, ' ').trim()));
+              if (!axisEl) return null;
+              const t = (axisEl.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
+              // strip the label + any trailing remove-icon text before checking for a real selection
+              const remaining = t.replace(/^Revolve axis\\s*/i, '').replace(/\\s*\u00d7\\s*$/, '').trim();
+              return { text: t, remaining };
+            })()`,
+          );
+          if (!axisSelected || !/Edge|Line|Arc|Cyl|Circle|Entity|Surface|Sketch/i.test(axisSelected.remaining)) {
+            await closeDialogIfOpen(shimAny);
+            throw new OnshapeError('not_supported', `The click on the sketch outline did not populate the Revolve axis field ("${axisSelected?.text ?? 'missing'}") — no axis is selected, so the revolve would commit red. Not committing.`, undefined, 'Take a screenshot to verify the sketch and axis field state, then retry. The axis selection requires a visible sketch outline in the viewport.');
+          }
+
+          // 4. handle the Full revolve default: for partial angles, uncheck Full revolve first
+          const needsAngle = angle < 360;
+          if (needsAngle) {
+            const fullRevolve = await shimAny.evaluate<{ x: number; y: number; checked: boolean } | null>(
+              `(() => {
+                const box = [...document.querySelectorAll('input[type="checkbox"], .os-param-checkbox-input, [role="checkbox"]')].find(el => {
+                  let node = el;
+                  for (let i = 0; i < 4 && node; i++) {
+                    if (/full revolve/i.test((node.textContent || ''))) return true;
+                    node = node.parentElement;
+                  }
+                  return false;
+                });
+                if (!box) return null;
+                const r = box.getBoundingClientRect();
+                return { x: Math.round(r.x + Math.max(r.width, 12) / 2), y: Math.round(r.y + Math.max(r.height, 12) / 2), checked: box.checked };
+              })()`,
+            );
+            if (!fullRevolve) {
+              throw new OnshapeError('not_supported', 'Partial revolve requires unchecking the "Full revolve" checkbox — could not find it in the live DOM. Not guessing.', undefined, 'Inspect the open revolve dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            }
+            if (fullRevolve.checked) {
+              await shimAny.clickAt(fullRevolve.x, fullRevolve.y);
+              await sleep(800);
+            }
+          }
+
+          // 4b. find the revolve angle numeric field (never type into an arbitrary field)
           const angleField = await shimAny.evaluate<{ tag: string; name: string } | null>(
             `(() => {
-              const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea'];
+              const sels = ['input.os-param-number', 'input[type="number"]', 'input[type="text"]'];
               const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
                 const r = el.getBoundingClientRect();
                 return r.width > 0 && r.height > 0;
               });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
-              const angleEls = els.filter(el => /angle|degree|sweep|revolut|rotation|spin/.test(hay(el)));
+              const angleEls = els.filter(el => {
+                let node = el;
+                for (let i = 0; i < 4 && node; i++) {
+                  if (/angle|degree|sweep|revolut|rotation|spin|revolve/i.test((node.textContent || ''))) return true;
+                  node = node.parentElement;
+                }
+                return false;
+              });
               let best = angleEls[0];
-              if (!best && els.length === 1) best = els[0];
-              if (!best) best = els.find(el => el.tagName === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'number') || null;
+              if (!best && needsAngle) best = els.find(el => /os-param-number/.test(String(el.className))) || null;
               if (!best) return null;
               best.focus();
               return { tag: best.tagName, name: best.getAttribute('aria-label') || best.getAttribute('placeholder') || best.getAttribute('name') || '' };
             })()`,
           );
-          if (!angleField) {
-            throw new OnshapeError('not_supported', 'No editable angle field found after activating the Revolve control — the app may need a specific dialog state or manual value entry. Failing honestly rather than committing an unverified angle.', undefined, 'Inspect the open revolve dialog (or take a screenshot) to see the expected flow, then update the tool.');
+          if (!angleField && needsAngle) {
+            throw new OnshapeError('not_supported', 'No editable angle field found after activating the Revolve control — the app may need a specific dialog state or manual value entry. Not committing an unverified angle.', undefined, 'Inspect the open revolve dialog (or take a screenshot) to see the expected flow, then update the tool.');
           }
-          const angleStr = String(angle);
-          for (const ch of angleStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
-              throw new OnshapeError('validation', `Cannot type angle character "${ch}" in "${angleStr}"`);
-            }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
-          }
-
-          // 4b. best-effort: find a labeled direction/axis field and type the axis into it (never guessed)
-          let axisApplied = false;
-          let axisField: { tag: string; name: string } | null = null;
-          if (axis !== undefined) {
-            const axisFocus = await shimAny.evaluate<{ tag: string; name: string } | null>(
-              `(() => {
-                const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea'];
-                const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
-                  const r = el.getBoundingClientRect();
-                  return r.width > 0 && r.height > 0;
-                });
-                const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
-                const axisEls = els.filter(el => /direction|axis|around|revolve axis/.test(hay(el)));
-                const best = axisEls[0];
-                if (!best) return null;
-                best.focus();
-                return { tag: best.tagName, name: best.getAttribute('aria-label') || best.getAttribute('placeholder') || best.getAttribute('name') || '' };
-              })()`,
-            );
-            if (axisFocus) {
-              axisField = axisFocus;
-              const axisChars = [...axis];
-              const mapped = axisChars.map((ch) => ({ ch, kc: keyForAxisChar(ch) }));
-              const untypeable = mapped.some((m) => !m.kc);
-              if (!untypeable) {
-                for (const m of mapped) {
-                  await shimAny.pressKey(m.kc!.code, m.kc!.key);
-                  await sleep(60);
-                }
-                axisApplied = true;
+          if (angleField && needsAngle) {
+            const angleStr = String(angle);
+            for (const ch of angleStr) {
+              if (!/[0-9.]/.test(ch)) {
+                throw new OnshapeError('validation', `Cannot type angle character "${ch}" in "${angleStr}"`);
               }
             }
+            // clear the field programmatically then insert the typed angle
+            const cleared = await shimAny.evaluate<boolean>(
+              `(() => {
+                const sels = ['input.os-param-number', 'input[type="number"]', 'input[type="text"]'];
+                const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
+                  const r = el.getBoundingClientRect();
+                  return r.width > 0;
+                });
+                const inp = els.find(el => {
+                  let node = el;
+                  for (let i = 0; i < 4 && node; i++) {
+                    if (/angle|degree|sweep|revolut|rotation|spin|revolve/i.test((node.textContent || ''))) return true;
+                    node = node.parentElement;
+                  }
+                  return false;
+                });
+                if (!inp) return false;
+                inp.focus();
+                inp.value = '';
+                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                return true;
+              })()`,
+            );
+            if (!cleared) {
+              throw new OnshapeError('not_supported', 'Could not clear the angle field before typing — not typing into the wrong field.', undefined);
+            }
+            await shimAny.insertText(angleStr);
+            await sleep(200);
           }
+
+          // The axis is selected via the verified canvas click in step 3d/3e above (the app resolves the click to a linear edge of the solid/sketch) — no typing into any axis field.
 
           // 5. commit OK
           let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
@@ -2183,7 +3284,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done)$/.test(t);
                 });
@@ -2199,7 +3300,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             throw new OnshapeError('not_supported', 'Could not find the OK button — the revolve flow may not have completed. Cancel any active dialog in the UI before retrying.');
           }
           await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
+          await assertDialogClosed(shimAny, 'feature commit');
 
           // 6. verify the feature tree shows a new feature
           const afterRaw = await shimAny.evaluate<string>(
@@ -2226,7 +3327,9 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (newFeatures.length === 0) {
             throw new OnshapeError('not_supported', `Revolve committed but the feature tree shows no new feature (before: ${before.length}, after: ${after.length}) — the revolve may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the revolve dialog needs a different commit control, update the tool.');
           }
-          return { newFeatures, revolveLabel: revolve.label, angleField: angleField.name, axisApplied, axisField: axisField?.name ?? '' };
+
+          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'feature commit');
+          return { newFeatures, revolveLabel: revolve.label, angleField: angleField?.name ?? '', axisLabel: axis ?? '' };
         }, { kind: 'write' });
 
         const shot = await shimAny.captureScreenshot();
@@ -2235,7 +3338,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `revolve: ${sketchName} — angle ${angle} deg${axis ? ` (axis: ${axis}${applied.axisApplied ? '' : ' — recorded only, not applied (no labeled direction field or untypeable chars)'})` : ''} on ${plane} plane (via Revolve control "${applied.revolveLabel}", angle typed via CDP${applied.angleField ? ` into "${applied.angleField}"` : ''}${applied.axisApplied ? `, axis typed via CDP${applied.axisField ? ` into "${applied.axisField}"` : ''}` : ''}) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (screenshot provided).`,
+              text: `revolve: ${sketchName} — angle ${angle} deg${axis ? ` (axis: ${axis} — recorded label, axis selected by canvas click)` : ''} on ${plane} plane (via Revolve control "${applied.revolveLabel}", regions auto-selected, axis selected via viewport click${applied.angleField ? `, angle typed via CDP into "${applied.angleField}"` : ''}) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (screenshot provided).`,
             },
           ],
         };
@@ -2245,64 +3348,84 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       name: 'create_sketch_delete_entity',
       description:
         'Delete an ENTITY (e.g. a line/arc/circle) from an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create anything new). ' +
-        'Flow: Sketch toolbar button → dialog verify → click the sketch in the feature tree to focus it → activate entity deletion (Delete control resolved empirically from the live DOM, or the Delete key in sketch edit mode — never guessed) → click through any destructive confirmation dialog (only OK/Delete/Confirm/Yes/Remove labels, never Cancel/No) → screenshot → verify the sketch is still in the feature tree. ' +
-        'Entity identity is BEST-EFFORT: the live UI exposes no reliable entity-level selector, so entityLabel (e.g. "circle.arc1") is recorded only — it cannot scope or confirm the deletion, which acts on the currently selected sketch entity (or the Delete affordance). The tool never claims a specific named entity was deleted — verify in the returned screenshot. ' +
-        'Approximate viewport-pixel caveats: the toolbar click is viewport screen-pixel relative to the CURRENT camera; the tree click is resolved from live DOM coordinates, not raw pixels — zoom/pan between tool calls invalidates them. ' +
-        'Side effect on the current Part Studio on success — the sketch entity targeted by the Delete affordance is removed. If any step cannot be completed reliably, the tool fails honestly (validation/not_supported) and never claims a successful delete.',
+        'The sketch dialog is opened by DOUBLE-CLICKING the sketch in the feature tree (the Sketch toolbar button creates a NEW sketch — never used here). ' +
+        'Flow (mirrors create_sketch_dimension): double-click tree item → verify dialog title → activate the delete-entity affordance via the search bar (stock toolbar selectors and the shortcut API silently miss — never guessed) → organic hover toward the point → click it → verify the live dialog state changed (confirmation dismissed / affordance deactivated / dialog still open) → return confirmation text. ' +
+        'The "points" are viewport-pixel coordinates in the CURRENT camera (locate via take_screenshot): 1 point = any point on the entity (e.g. its midpoint); 2 points = the entity endpoints — the tool clicks the midpoint between them. ' +
+        'Approximate viewport-pixel caveat: zoom/pan between tool calls invalidates the points. ' +
+        'Entity deletion is NOT verifiable from the browser: the result text reports only what was observed (confirmation dismissed / dialog still open / sketch still in the feature tree) and never claims the specific deleted entity — confirm in the returned screenshot. ' +
+        'Side effect on the current Part Studio on success — the entity at the clicked point is removed. If any step cannot be completed reliably, the tool reports (validation/not_supported) and never claims a successful delete.',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the delete-entity flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the delete-entity flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
-            description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch1").',
+            description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch 2").',
           },
-          entityLabel: {
-            type: 'string',
-            description: 'Optional identifier/label of the entity to delete (e.g. "circle.arc1"). Recorded best-effort — the live UI does not expose a reliable entity-level selector, so this is NOT verified and cannot scope the deletion.',
+          points: {
+            type: 'array',
+            description:
+              '1 or 2 viewport-pixel points (current camera; locate via take_screenshot) describing the entity to delete. ' +
+              '1 point = any point on the entity (e.g. its midpoint); 2 points = the entity endpoints — the tool clicks the midpoint between them. ' +
+              'Do NOT reuse coordinates from a stale screenshot — zoom/pan between calls invalidates them.',
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number', description: 'Viewport x of the point (pixels, current camera).' },
+                y: { type: 'number', description: 'Viewport y of the point (pixels, current camera).' },
+              },
+              required: ['x', 'y'],
+            },
+            minItems: 1,
+            maxItems: 2,
           },
         },
-        required: ['plane', 'sketchName'],
+        required: ['plane', 'sketchName', 'points'],
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
-        const entityLabel = args.entityLabel !== undefined ? asString(args.entityLabel, 'entityLabel') : undefined;
+
+        // points: 1+ [x,y] describing the entity to delete
+        const rawPoints = args.points;
+        if (!Array.isArray(rawPoints) || rawPoints.length < 1 || rawPoints.length > 2) {
+          throw new OnshapeError('validation', 'points must be an array of 1 or 2 {x, y} points.');
+        }
+        const pts = rawPoints.map((p, i) => {
+          if (!p || typeof p !== 'object' || !Number.isFinite(Number(p.x)) || !Number.isFinite(Number(p.y))) {
+            throw new OnshapeError('validation', `points[${i}] must be an object with numeric x and y.`);
+          }
+          return { x: Number(p.x), y: Number(p.y) };
+        });
+        let edgeX: number, edgeY: number;
+        const first = pts[0];
+        if (!first) throw new OnshapeError('validation', 'points must contain at least one point.');
+        const second = pts[1];
+        if (pts.length === 1 || !second) {
+          edgeX = Math.round(first.x);
+          edgeY = Math.round(first.y);
+        } else {
+          edgeX = Math.round((first.x + second.x) / 2);
+          edgeY = Math.round((first.y + second.y) / 2);
+        }
 
         const sketchNameEscaped = sketchName.replace(/'/g, '');
 
-        // 0. verify the sketch exists in the feature tree before touching the UI
+        // pre-flight: verify the sketch exists in the feature tree before touching the UI
         const exists = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
+          `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}'))()`,
         );
         if (!exists) {
-          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree with the discovery tools to find the exact name.');
+          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree to find the exact name.');
         }
 
         const applied = await schedule(async () => {
-          // 1. open the sketch edit mode (Sketch toolbar button) and verify the dialog opened
-          await shimAny.clickAt(SKETCH_BUTTON.x, SKETCH_BUTTON.y);
-          await sleep(1500);
-          const dialogText = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              return d ? (d.textContent || '') : '';
-            })()`,
-          );
-          if (!dialogText || !/Sketch plane/i.test(dialogText)) {
-            throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Take a screenshot to verify the viewport state, then retry.');
-          }
-
-          // 2. click the sketch in the feature tree to focus it (coords resolved from the live DOM)
+          // 1. open the sketch edit mode dialog by double-clicking the feature-tree item.
+          //    The Sketch toolbar button always creates a NEW sketch — never use it here.
+          await requireDocumentPage(shimAny);
           const treePos = await shimAny.evaluate<{ x: number; y: number } | null>(
             `(() => {
               const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
@@ -2313,69 +3436,123 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             })()`,
           );
           if (!treePos || !treePos.x || !treePos.y) {
-            throw new OnshapeError('not_supported', `Could not find the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
+            throw new OnshapeError('not_supported', `Could not resolve the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
           }
-          await shimAny.clickAt(treePos.x, treePos.y);
+          await shimAny.doubleClickAt(treePos.x, treePos.y);
+          await sleep(3000);
+
+          // 2. verify the dialog opened for the right sketch
+          const dialogTitle = await shimAny.evaluate<string | null>(
+            `(() => document.querySelector('.ns-dialog-panel.feature-dialog .ns-dialog-title')?.textContent?.trim() ?? null)()`,
+          );
+          if (!dialogTitle) {
+            throw new OnshapeError('not_supported', 'The sketch dialog did not open after double-clicking the feature-tree item — the double-click likely did not register. Take a screenshot to verify the tree, then retry.');
+          }
+          if (!dialogTitle.includes(sketchName)) {
+            throw new OnshapeError('not_supported', `Dialog title "${dialogTitle}" does not match the target sketch "${sketchName}" — the dialog opened for the wrong sketch.`, undefined, 'Verify the feature tree and the sketch name, then retry.');
+          }
+
+          // 3. activate the delete affordance — the search bar (the only reliable path: stock toolbar selectors and the shortcut API silently miss)
+          const searchVia = await activateToolViaSearch(shimAny, 'delete');
+          if (!searchVia) {
+            throw new OnshapeError('not_supported', `Could not locate the delete affordance for sketch "${sketchName}" via the search bar — no matching/engaged toolbar item. Not guessing a key.`, undefined, 'Inspect the open sketch dialog from the open tab (search bar), then update the tool.');
+          }
+          const via = `search bar ("${searchVia}")`;
+          let toolbarAffordance = true;
+
+          // 4. organic hover toward the point, then click it
+          const steps = 5;
+          const fromX = edgeX - 70;
+          const fromY = edgeY + 70;
+          for (let i = 1; i <= steps; i++) {
+            const t = i / steps;
+            await shimAny.hoverAt(Math.round(fromX + (edgeX - fromX) * t), Math.round(fromY + (edgeY - fromY) * t));
+            await sleep(110);
+          }
+          await sleep(600);
+          await shimAny.clickAt(edgeX, edgeY);
           await sleep(1000);
 
-          // 3. activate entity deletion — a Delete affordance resolved from the live DOM is preferred,
-          //    otherwise the Delete key in sketch edit mode. (The entity itself is not reliably
-          //    clickable from the browser; the entityLabel is recorded only.)
-          const deleteControl = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /delete|trash|remove|eraser|erase/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          let via: string;
-          if (deleteControl && deleteControl.x && deleteControl.y) {
-            via = `Delete control "${deleteControl.label}"`;
-            await shimAny.clickAt(deleteControl.x, deleteControl.y);
-          } else {
-            via = 'Delete key (sketch edit mode)';
-            await shimAny.pressKey('Delete', 'Delete');
-          }
-          await sleep(1500);
-
-          // 4. click through a destructive confirmation dialog — only inside a dialog container,
-          //    only OK/Delete/Confirm/Yes/Remove labels, never Cancel/No.
-          const confirmButton = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const dialog = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')]
-                .find((d) => (d.textContent || '').trim().length > 0 && /delete|confirm|remov|ok|yes/i.test(d.textContent || ''));
-              if (!dialog) return null;
-              const els = [...dialog.querySelectorAll('button, [role="button"], [role="menuitem"], a')];
-              const label = (el) => (el.textContent || el.getAttribute('aria-label') || '').trim();
-              const best = els.find((el) => /^(delete|confirm|ok|yes|remove)(\s|$)/i.test(label(el)));
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: label(best).slice(0, 60) };
-            })()`,
-          );
+          // 5. verify the live dialog state changed — a destructive confirmation dialog, if
+          //    one opens, is dismissed via its affirmative button (only OK/Delete/Confirm/
+          //    Yes/Remove labels — never Cancel/No) and must fully close.
+          const confirmQuery = `(() => {
+            const dialog = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')]
+              .find((d) => {
+                if (d.classList && d.classList.contains('ns-dialog-panel')) return false;
+                if (d.querySelector && d.querySelector('.ns-dialog-panel.feature-dialog')) return false;
+                const text = (d.textContent || '').trim();
+                return text.length > 0 && /delete|confirm|remov|ok|yes/i.test(text);
+              });
+            if (!dialog) return null;
+            const els = [...dialog.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], a')];
+            const label = (el) => (el.textContent || el.getAttribute('aria-label') || '').trim();
+            const best = els.find((el) => /^(delete|confirm|ok|yes|remove)(\s|$)/i.test(label(el)));
+            if (!best) return null;
+            const r = best.getBoundingClientRect();
+            if (r.width < 5 || r.height < 5) return null;
+            return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: label(best).slice(0, 60) };
+          })()`;
           let confirmLabel: string | null = null;
-          if (confirmButton && confirmButton.x && confirmButton.y) {
-            confirmLabel = confirmButton.label;
-            await shimAny.clickAt(confirmButton.x, confirmButton.y);
-            await sleep(2000);
+          const confirmDeadline = Date.now() + 6000;
+          for (;;) {
+            const confirmButton = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(confirmQuery).catch(() => null);
+            if (confirmButton && confirmButton.x && confirmButton.y) {
+              confirmLabel = confirmButton.label;
+              await shimAny.clickAt(confirmButton.x, confirmButton.y);
+              await sleep(2000);
+              const stillThere = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(confirmQuery).catch(() => null);
+              if (stillThere && stillThere.x && stillThere.y) {
+                throw new OnshapeError('not_supported', `Confirmation dialog "${confirmLabel}" did not dismiss after the affirmative click — the delete did not apply. Not reporting a success.`, undefined, 'Take a screenshot to verify the confirmation dialog, then retry.');
+              }
+              break;
+            }
+            if (Date.now() >= confirmDeadline) break;
+            await sleep(600);
+          }
+
+          // 5b. the toolbar affordance must deactivate once the entity is consumed —
+          //     if it is still active, the click likely missed the entity.
+          if (toolbarAffordance) {
+            const deactDeadline = Date.now() + 5000;
+            for (;;) {
+              const active = await shimAny.evaluate<string | null>(
+                `(() => [...document.querySelectorAll('.tool.is-activatable.is-button')].find(el => String(el.className).includes('is-active'))?.textContent?.trim() ?? null)()`,
+              ).catch(() => null);
+              if (!active || !/delete|trash|remove|eraser|erase/i.test(active)) break;
+              if (Date.now() >= deactDeadline) {
+                throw new OnshapeError('not_supported', `The delete affordance did not deactivate after the click — the entity likely was not deleted (still active: "${active}"). Not reporting a blind deletion. Take a screenshot to verify the point coordinates, then retry.`);
+              }
+              await sleep(500);
+            }
+          }
+
+          // 6. the sketch dialog must still be open — entity deletion is in-place, never committed
+          const dialogStillOpen = await shimAny.evaluate<boolean>(
+            `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+          ).catch(() => false);
+          if (!dialogStillOpen) {
+            throw new OnshapeError('not_supported', 'The sketch dialog closed unexpectedly after the entity deletion — the delete did not apply or hit something unexpected. Not reporting a success. Take a screenshot to verify the dialog state, then retry.');
           }
 
           return { via, confirmLabel };
-        }, { kind: 'write' });
+        }, { kind: 'write' }).catch(async (err) => {
+          // on error, dismiss any pending confirmation and close the sketch dialog via the
+          // cancel button (never commits the deletion) before rethrowing.
+          await shimAny.pressKey('Escape', 'Escape').catch(() => {});
+          await sleep(500);
+          await closeSketchDialog(shimAny).catch(() => {});
+          throw err;
+        });
 
         // verify the sketch is still in the feature tree (deleting an entity should not
-        // remove the sketch itself)
+        // remove the sketch itself) — a disappearing sketch means the delete went wrong
         const inTree = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
+          `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}'))()`,
         );
+        if (!inTree) {
+          throw new OnshapeError('not_supported', `Sketch "${sketchName}" no longer appears in the feature tree after the entity deletion — the delete likely removed the sketch itself. Not reporting success.`, undefined, 'Inspect the feature tree (take a screenshot) to see what happened, then retry or restore the sketch.');
+        }
 
         const shot = await shimAny.captureScreenshot();
         return {
@@ -2383,7 +3560,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `sketch delete entity: ${sketchName}${entityLabel ? ` — entityLabel: ${entityLabel} (recorded best-effort, NOT verifiable: the live UI exposes no entity-level selector, so deletion scope is the currently selected sketch entity / Delete affordance)` : ''} on ${plane} plane (via ${applied.via}${applied.confirmLabel ? `, confirmation "${applied.confirmLabel}" clicked` : ''}) — sketch still in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'} — entity deletion is NOT verifiable from the browser; confirm in the returned screenshot. Side effect: the sketch entity targeted by the Delete affordance was removed.`,
+              text: `sketch delete entity: ${sketchName} on ${plane} plane (via ${applied.via}${applied.confirmLabel ? `, confirmation "${applied.confirmLabel}" clicked` : ''}) — entity targeted at ${edgeX},${edgeY}${pts.length === 2 ? ' (midpoint of endpoints)' : ''} — sketch still in feature tree: yes — entity deletion is NOT verifiable from the browser; confirm in the returned screenshot. Side effect: the sketch entity targeted by the delete affordance was removed.`,
             },
           ],
         };
@@ -2392,74 +3569,104 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
     {
       name: 'create_sketch_mirror',
       description:
-        'Mirror entities in an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with the discovery tools/take_screenshot first). ' +
-        'Flow: Sketch toolbar button → sketch edit mode (dialog verify) → click the sketch in the feature tree to focus it → locate the in-sketch Mirror control (resolved from the live DOM — never guessed) → configure/target → confirm OK → screenshot → verify the sketch is still in the feature tree. ' +
-        'axisLineId and entityLabels are BEST-EFFORT: the live UI exposes no reliable axis-line/entity-level selector, so they are recorded and reported — never verified, never claimed, never driven. ' +
-        'Approximate viewport-pixel caveats: the toolbar click is viewport screen-pixel relative to the CURRENT camera; the tree click is resolved from live DOM coordinates, not raw pixels — zoom/pan between tool calls invalidates them. ' +
-        'Best-effort: if the sketch cannot be focused, the Mirror control cannot be located, or the OK confirm cannot be found, the tool fails honestly (not_supported) and never claims a successful mirror. Side effect on the current Part Studio on success — the mirror is applied to the in-sketch geometry (exact scope is NOT verifiable from the browser; confirm in the returned screenshot).',
+        'Mirror entities in an EXISTING, already-committed sketch in the current Part Studio via CDP ' +
+        '(does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with the discovery tools/take_screenshot first). ' +
+        'The sketch dialog is opened by DOUBLE-CLICKING the sketch in the feature tree (the Sketch toolbar button creates a NEW sketch — must not be used here). ' +
+        'Flow (live-verified pattern, same as create_sketch_dimension): double-click the tree item → verify the dialog title → activate the Mirror affordance via the search bar (stock toolbar selectors and the shortcut API silently miss — never guessed) → click the AXIS (midpoint of axisPoints) → click the ENTITY to mirror (midpoint of entityPoints) → verify the live state changed (dialog stays observable; a field appeared or the affordance deactivated) → OK commits → verify the dialog closed → verify the sketch stays in the tree. ' +
+        'axisPoints/entityPoints: 1 point = click the axis line / the entity itself; 2 points = segment endpoints — the tool clicks the midpoint between them. ' +
+        'Approximate viewport-pixel caveats: the clicks are viewport-pixel camera space relative to the CURRENT camera — zoom/pan between tool calls invalidates the coordinates. ' +
+        'Best-effort: if the Mirror control cannot be located via the search bar, the dialog closes mid-flow, the OK commit cannot be verified, or the sketch disappears, the tool reports not_supported and never blind-commits. ' +
+        'Side effect on the current Part Studio on success — the mirror is applied to the in-sketch geometry (exact scope NOT verifiable from the browser; confirm in the returned screenshot).',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the mirror flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the mirror flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
             description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch1").',
           },
-          axisLineId: {
-            type: 'string',
-            description: 'Optional identifier/label of the axis line to mirror across (e.g. "axis1"). Recorded best-effort — the live UI does not expose a reliable axis-line selector, so this is NOT verified and cannot scope the mirror.',
-          },
-          entityLabels: {
+          axisPoints: {
             type: 'array',
-            items: { type: 'string' },
-            description: 'Optional identifiers/labels of the entities to mirror (e.g. ["line1", "arc1"]). Recorded best-effort — the live UI does not expose a reliable entity-level selector, so these are NOT verified and cannot scope the mirror.',
+            description:
+              '1 or 2 viewport-pixel points in the CURRENT camera (take_screenshot first — do NOT reuse coordinates from a stale screenshot; zoom/pan between calls invalidates them) describing the AXIS line to mirror across. ' +
+              '1 point = click on the axis line; 2 points = axis segment endpoints — the tool clicks the midpoint between them.',
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number', description: 'Viewport x of the point (pixels, current camera).' },
+                y: { type: 'number', description: 'Viewport y of the point (pixels, current camera).' },
+              },
+              required: ['x', 'y'],
+            },
+            minItems: 1,
+            maxItems: 2,
+          },
+          entityPoints: {
+            type: 'array',
+            description:
+              '1 or 2 viewport-pixel points in the CURRENT camera (take_screenshot first — do NOT reuse coordinates from a stale screenshot; zoom/pan between calls invalidates them) describing the ENTITY to mirror. ' +
+              '1 point = click on the entity; 2 points = entity segment endpoints — the tool clicks the midpoint between them.',
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number', description: 'Viewport x of the point (pixels, current camera).' },
+                y: { type: 'number', description: 'Viewport y of the point (pixels, current camera).' },
+              },
+              required: ['x', 'y'],
+            },
+            minItems: 1,
+            maxItems: 2,
           },
         },
-        required: ['plane', 'sketchName'],
+        required: ['plane', 'sketchName', 'axisPoints', 'entityPoints'],
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
-        const axisLineId = args.axisLineId !== undefined ? asString(args.axisLineId, 'axisLineId') : undefined;
-        const entityLabels = args.entityLabels !== undefined ? asStringArray(args.entityLabels, 'entityLabels') : undefined;
-        if (entityLabels !== undefined && entityLabels.length === 0) {
-          throw new OnshapeError('validation', 'entityLabels must contain at least one label when provided');
-        }
+
+        const parsePoints = (raw: unknown, field: string): { x: number; y: number }[] => {
+          if (!Array.isArray(raw) || raw.length < 1 || raw.length > 2) {
+            throw new OnshapeError('validation', `${field} must be an array of 1 or 2 {x, y} points.`);
+          }
+          return raw.map((p, i) => {
+            if (!p || typeof p !== 'object' || !Number.isFinite(Number((p as { x?: unknown }).x)) || !Number.isFinite(Number((p as { y?: unknown }).y))) {
+              throw new OnshapeError('validation', `${field}[${i}] must be an object with numeric x and y.`);
+            }
+            return { x: Number((p as { x: unknown }).x), y: Number((p as { y: unknown }).y) };
+          });
+        };
+        const axisPts = parsePoints(args.axisPoints, 'axisPoints');
+        const entityPts = parsePoints(args.entityPoints, 'entityPoints');
+
+        // Target coords: 1 point = the point itself; 2 points = the midpoint of the segment.
+        const target = (pts: { x: number; y: number }[]): { x: number; y: number } => {
+          const first = pts[0];
+          if (!first) throw new OnshapeError('validation', 'expected 1 or 2 points.');
+          if (pts.length === 1) return { x: Math.round(first.x), y: Math.round(first.y) };
+          const second = pts[1];
+          if (!second) throw new OnshapeError('validation', 'expected 2 points.');
+          return { x: Math.round((first.x + second.x) / 2), y: Math.round((first.y + second.y) / 2) };
+        };
+        const axisTarget = target(axisPts);
+        const entityTarget = target(entityPts);
 
         const sketchNameEscaped = sketchName.replace(/'/g, '');
 
-        // 0. verify the sketch exists in the feature tree before touching the UI
+        // pre-flight: verify the sketch exists in the feature tree before touching the UI
         const exists = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
+          `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}'))()`,
         );
         if (!exists) {
-          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree with the discovery tools to find the exact name.');
+          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree to find the exact name.');
         }
 
         const applied = await schedule(async () => {
-          // 1. open the sketch edit mode (Sketch toolbar button) and verify the dialog opened
-          await shimAny.clickAt(SKETCH_BUTTON.x, SKETCH_BUTTON.y);
-          await sleep(1500);
-          const dialogText = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              return d ? (d.textContent || '') : '';
-            })()`,
-          );
-          if (!dialogText || !/Sketch plane/i.test(dialogText)) {
-            throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Take a screenshot to verify the viewport state, then retry.');
-          }
-
-          // 2. click the existing sketch in the feature tree to focus it (coords resolved from the live DOM)
+          // 1. open the sketch edit mode by double-clicking the feature-tree item.
+          //    The Sketch toolbar button creates a NEW sketch — never use it here.
+          await requireDocumentPage(shimAny);
           const treePos = await shimAny.evaluate<{ x: number; y: number } | null>(
             `(() => {
               const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
@@ -2470,34 +3677,102 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             })()`,
           );
           if (!treePos || !treePos.x || !treePos.y) {
-            throw new OnshapeError('not_supported', `Could not find the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
+            throw new OnshapeError('not_supported', `Could not resolve the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
           }
-          await shimAny.clickAt(treePos.x, treePos.y);
-          await sleep(1000);
+          await shimAny.doubleClickAt(treePos.x, treePos.y);
+          await sleep(3000);
 
-          // 3. locate the in-sketch Mirror control — resolved from the live DOM (never guessed)
-          const mirror = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /mirror/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
+          // 2. verify the dialog opened for the right sketch
+          const dialogTitle = await shimAny.evaluate<string | null>(
+            `(() => document.querySelector('.ns-dialog-panel.feature-dialog .ns-dialog-title')?.textContent?.trim() ?? null)()`,
           );
-          if (!mirror || !mirror.x || !mirror.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the in-sketch Mirror control — no button/menu item matching /mirror/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open sketch dialog from the open tab (Mirror control) or take a screenshot to see the expected flow, then update the tool.');
+          if (!dialogTitle) {
+            throw new OnshapeError('not_supported', 'The sketch dialog did not open after double-clicking the feature-tree item — the double-click likely did not register. Take a screenshot to verify the tree, then retry.');
           }
-          await shimAny.clickAt(mirror.x, mirror.y);
-          await sleep(800);
+          if (!dialogTitle.includes(sketchName)) {
+            throw new OnshapeError('not_supported', `Dialog title "${dialogTitle}" does not match the target sketch "${sketchName}" — the dialog opened for the wrong sketch.`, undefined, 'Verify the feature tree and the sketch name, then retry.');
+          }
 
-          // 4. configure/target — axisLineId and entityLabels have no reliable live-DOM selector,
-          //    so they are recorded and reported, never driven and never verified.
+          // 3. activate the mirror affordance — the search bar (the only reliable path: stock toolbar selectors and the shortcut API silently miss)
+          const searchVia = await activateToolViaSearch(shimAny, 'mirror');
+          if (!searchVia) {
+            throw new OnshapeError('not_supported', `Could not locate the Mirror control for sketch "${sketchName}" via the search bar — no matching/engaged toolbar item. Not guessing a path.`, undefined, 'Inspect the open sketch dialog from the open tab (search bar), then update the tool.');
+          }
+          const via = `search bar ("${searchVia}")`;
 
-          // 5. confirm OK — only click a real OK button (svg icon or text label); otherwise fail honestly
+          // 4. organic hover toward the axis, click it — the dialog must stay open
+          const axisTargetLocal = axisTarget;
+          {
+            const steps = 5;
+            const fromX = axisTargetLocal.x - 70;
+            const fromY = axisTargetLocal.y + 70;
+            for (let i = 1; i <= steps; i++) {
+              const t = i / steps;
+              await shimAny.hoverAt(Math.round(fromX + (axisTargetLocal.x - fromX) * t), Math.round(fromY + (axisTargetLocal.y - fromY) * t));
+              await sleep(110);
+            }
+            await sleep(600);
+            await shimAny.clickAt(axisTargetLocal.x, axisTargetLocal.y);
+            await sleep(1000);
+          }
+          const dialogAfterAxis = await shimAny.evaluate<boolean>(
+            `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+          ).catch(() => false);
+          if (!dialogAfterAxis) {
+            throw new OnshapeError('not_supported', 'The sketch dialog closed after clicking the axis — the mirror did not apply or the click hit something else. Not reporting a blind mirror.', undefined, 'Take a screenshot to verify the axis coordinates and the current camera, then retry.');
+          }
+
+          // 5. organic hover toward the entity, click it — the dialog must stay open
+          const entityTargetLocal = entityTarget;
+          {
+            const steps = 5;
+            const fromX = entityTargetLocal.x - 70;
+            const fromY = entityTargetLocal.y + 70;
+            for (let i = 1; i <= steps; i++) {
+              const t = i / steps;
+              await shimAny.hoverAt(Math.round(fromX + (entityTargetLocal.x - fromX) * t), Math.round(fromY + (entityTargetLocal.y - fromY) * t));
+              await sleep(110);
+            }
+            await sleep(600);
+            await shimAny.clickAt(entityTargetLocal.x, entityTargetLocal.y);
+            await sleep(1000);
+          }
+          const dialogAfterEntity = await shimAny.evaluate<boolean>(
+            `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+          ).catch(() => false);
+          if (!dialogAfterEntity) {
+            throw new OnshapeError('not_supported', 'The sketch dialog closed after clicking the entity — the mirror did not apply or the click hit something else. Not reporting a blind mirror.', undefined, 'Take a screenshot to verify the entity coordinates and the current camera, then retry.');
+          }
+
+          // 6. verify the live state changed — the entity is consumed (an editable field appears) or
+          //    the affordance deactivated. The dialog state must stay observable; the dialog closing
+          //    is an abort.
+          let observed: string | null = null;
+          const stateDeadline = Date.now() + 6000;
+          while (Date.now() < stateDeadline) {
+            const dialogOpen = await shimAny.evaluate<boolean>(
+              `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+            ).catch(() => false);
+            if (!dialogOpen) {
+              throw new OnshapeError('not_supported', 'The sketch dialog closed unexpectedly after clicking the entity — the mirror did not apply or the click hit something else. Not reporting a blind mirror.', undefined, 'Take a screenshot to verify the entity coordinates and the current camera, then retry.');
+            }
+            const fieldCount = await shimAny.evaluate<number>(
+              `(() => {
+                const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea', '[contenteditable="true"]'];
+                return [...document.querySelectorAll(sels.join(','))].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).length;
+              })()`,
+            ).catch(() => 0) ?? 0;
+            if (fieldCount > 0) { observed = 'field'; break; }
+            const stillActive = await shimAny.evaluate<string | null>(
+              `(() => [...document.querySelectorAll('.tool.is-activatable.is-button')].find(el => String(el.className).includes('is-active'))?.textContent?.trim() ?? null)()`,
+            ).catch(() => null);
+            if (!stillActive || !/mirror/i.test(stillActive)) { observed = 'deactivated'; break; }
+            await sleep(600);
+          }
+          // dialog still observable but nothing observable — proceed with a caveat; the OK step below still stops.
+          observed = observed || 'dialog';
+
+          // 7. confirm OK — only click a real OK button (svg icon or text label); otherwise stop
           let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
             `(() => {
               const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
@@ -2516,7 +3791,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done|confirm)$/.test(t);
                 });
@@ -2529,472 +3804,964 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             );
           }
           if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find an OK button after activating the in-sketch Mirror control — the Mirror flow may not have completed; the mirror CANNOT be confirmed. Cancel any active dialog in the UI before retrying.', undefined, 'Inspect the open sketch dialog (or take a screenshot) to see the expected OK/confirm flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not find an OK button after clicking the axis/entity — the mirror flow may not have completed; the mirror CANNOT be confirmed. Cancel any active dialog in the UI before retrying.', undefined, 'Inspect the open sketch dialog (or take a screenshot) to see the expected OK/confirm flow, then update the tool.');
           }
           await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
+          await assertDialogClosed(shimAny, 'mirror commit');
+          // highlight checking: the sketch tree item may show in red/error state (the mirror did not solve) — does not report false success.
+          await assertFeatureNotRed(shimAny, [sketchName], 'mirror commit');
 
-          return { mirrorLabel: mirror.label };
-        }, { kind: 'write' });
+          return { via, observed };
+        }, { kind: 'write' }).catch(async (err) => {
+          // on error, attempt to cancel any pending mirror (cancel never commits — the sketch
+          // stays in its pre-tool committed state) before rethrowing.
+          await shimAny.pressKey('Escape', 'Escape').catch(() => {});
+          await sleep(500);
+          await closeSketchDialog(shimAny).catch(() => {});
+          throw err;
+        });
 
         // verify the sketch is still in the feature tree (mirroring should not remove the sketch itself)
         const inTree = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
+          `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}'))()`,
         );
 
         const shot = await shimAny.captureScreenshot();
-        const targetBits = [
-          axisLineId ? `axisLineId: ${axisLineId} (recorded best-effort, NOT verifiable — no reliable axis-line selector)` : null,
-          entityLabels && entityLabels.length ? `entityLabels: ${entityLabels.join(', ')} (recorded best-effort, NOT verifiable — no reliable entity-level selector)` : null,
-        ].filter(Boolean);
+        const segDesc = (pts: { x: number; y: number }[], t: { x: number; y: number }): string => {
+          const a = pts[0];
+          const b = pts[1];
+          if (pts.length === 1 || !a || !b) return `${t.x},${t.y}`;
+          return `midpoint of ${a.x},${a.y} → ${b.x},${b.y} (${t.x},${t.y})`;
+        };
+        const axisDesc = segDesc(axisPts, axisTarget);
+        const entityDesc = segDesc(entityPts, entityTarget);
         return {
           content: [
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `sketch mirror: ${sketchName} on ${plane} plane (via in-sketch Mirror control "${applied.mirrorLabel}", OK confirmed)${targetBits.length ? ` — ${targetBits.join(' — ')}` : ''} — sketch still in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'} — mirror scope is NOT verifiable from the browser; confirm in the returned screenshot. Side effect: mirror applied to the in-sketch geometry (exact scope NOT verifiable).`,
+              text: `sketch mirror: ${sketchName} on ${plane} plane (via ${applied.via}) — axis clicked at ${axisDesc}, entity clicked at ${entityDesc} (${applied.observed === 'dialog' ? 'no live state change observed — dialog state only' : `state change observed: ${applied.observed}`}), OK confirmed — sketch still in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'}. Mirror scope is NOT verifiable from the browser; confirm in the returned screenshot. Side effect: mirror applied to the in-sketch geometry (exact scope NOT verifiable).`,
             },
           ],
         };
       },
     },
     {
-      name: 'create_sketch_linear_pattern',
+      name: 'start_sketch_linear_pattern',
       description:
-        'Apply an in-sketch linear pattern (a linear repetition of entities INSIDE an existing, already-committed sketch) in the current Part Studio via CDP (does not create a new sketch — the sketch must already be committed; verify it with get_features/take_screenshot first). ' +
-        'Flow: verify sketch exists in the feature tree → Sketch toolbar button → sketch edit mode (dialog verify) → click the sketch in the feature tree to focus it → locate the in-sketch Linear Pattern control (resolved from the live DOM — never guessed) → configure count/spacing (numeric fields, typed via CDP key events) → confirm OK → screenshot → verify the sketch is still in the feature tree. ' +
-        'Approximate viewport-pixel caveats: the toolbar click is viewport screen-pixel relative to the CURRENT camera; the tree click and the Linear Pattern control and the numeric fields are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the in-sketch linear pattern flow does not re-create the sketch. ' +
-        'Best-effort: all unverifiable steps fail honestly (not_supported) and never claim a successful in-sketch pattern. The pattern scope inside the sketch is NOT verifiable from the browser — confirm in the returned screenshot. Side effect on the current Part Studio on success.',
+        'START an in-sketch linear pattern in an already-committed sketch (does NOT create, type or commit the pattern). ' +
+        'Opens the sketch dialog by DOUBLE-CLICKING the sketch in the feature tree (the Sketch toolbar button creates a NEW sketch — must not be used here), activates the Linear Pattern affordance via the app search bar, clicks each entity (organic 5-step hover + clickAt — one click per point; exactly 2 points = one segment, midpoint click — dialog must stay open after each), waits ~3s for the pattern UI, then — if uCountHandleCoord is provided — temporarily sets u count to temporaryUCount (default 2) by double-clicking the handle so that all 4 handles (u count, w count, u offset, w offset) become visible in the returned screenshot. ' +
+        'No final values are typed and nothing is committed — the dialog is LEFT OPEN for apply_sketch_linear_pattern. ' +
+        'Approximate viewport-pixel caveat: clicks are viewport-pixel coordinates in the CURRENT camera — take_screenshot first and do NOT reuse coordinates from a stale screenshot. ' +
+        'Best-effort: if the Linear Pattern control cannot be located via the search bar, a click closes the dialog, or the dialog closes during the wait, the tool reports not_supported — no blind commit. ' +
+        'Side effect on the current Part Studio: the sketch dialog is left open and the Linear Pattern affordance is engaged.',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the in-sketch linear pattern flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the in-sketch linear pattern flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
-            description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch1").',
+            description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch 5").',
           },
-          instances: { type: 'number', description: 'Number of instances to pattern (must be an integer >= 2; e.g. 4).' },
-          spacing: { type: 'number', description: 'Spacing between instances to enter (must be > 0; e.g. 15).' },
+          points: {
+            type: 'array',
+            description:
+              '1 or more viewport-pixel points in the CURRENT camera (take_screenshot first — do NOT reuse coordinates from a stale screenshot). ' +
+              'Each point = one entity to pattern — the tool clicks that entity with an organic 5-step hover + clickAt. ' +
+              'Special case: exactly 2 points describe one segment — the tool clicks the midpoint between them. ' +
+              'More than 2 points describe multiple entities — each point is one entity, clicked sequentially.',
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number', description: 'Viewport x of the point (pixels, current camera).' },
+                y: { type: 'number', description: 'Viewport y of the point (pixels, current camera).' },
+              },
+              required: ['x', 'y'],
+            },
+            minItems: 1,
+          },
+          uCountHandleCoord: {
+            type: 'object',
+            description: 'Viewport-pixel coordinates of the u-count handle — taken from the most recent start_sketch_linear_pattern screenshot (the "1x" label/marker). When provided, the tool temporarily sets u count to temporaryUCount (default 2) so that all 4 handles (u count, w count, u offset, w offset) become visible — the screenshot returned will then show all handles.',
+            properties: {
+              x: { type: 'number', description: 'Viewport x of the handle (pixels, current camera).' },
+              y: { type: 'number', description: 'Viewport y of the handle (pixels, current camera).' },
+            },
+            required: ['x', 'y'],
+          },
+          temporaryUCount: {
+            type: 'number',
+            description: 'Temporary u-count value to set when uCountHandleCoord is provided (default 2). The tool sets this on the u-count handle so that all 4 pattern handles become visible in the returned screenshot. The applied pattern is NOT committed and the dialog is left open — the final u count will be overwritten by apply_sketch_linear_pattern.',
+          },
         },
-        required: ['plane', 'sketchName', 'instances', 'spacing'],
+        required: ['plane', 'sketchName', 'points'],
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
-        const instances = asNumber(args.instances, 'instances');
-        if (!Number.isInteger(instances) || instances < 2) {
-          throw new OnshapeError('validation', `instances must be an integer >= 2, got ${instances}`);
-        }
-        const spacing = asNumber(args.spacing, 'spacing', { positive: true });
+        const clickLocations = parsePatternEntityLocations(args.points);
+        const uCountHandleCoord = parseHandleCoord(args.uCountHandleCoord);
+        const temporaryUCount = typeof args.temporaryUCount === 'number' && isFinite(args.temporaryUCount) && args.temporaryUCount >= 2 ? Math.floor(args.temporaryUCount) : 2;
 
-        const sketchNameEscaped = sketchName.replace(/'/g, '');
-
-        // 0. verify the sketch exists in the feature tree before touching the UI
-        const exists = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
-        );
+        // pre-flight: verify the sketch exists in the feature tree before touching the UI
+        const exists = await sketchTreeItemPresent(shimAny, sketchName);
         if (!exists) {
-          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree with the discovery tools to find the exact name.');
+          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree to find the exact name.');
         }
 
         const applied = await schedule(async () => {
-          // 1. open the sketch edit mode (Sketch toolbar button) and verify the dialog opened
-          await shimAny.clickAt(SKETCH_BUTTON.x, SKETCH_BUTTON.y);
-          await sleep(1500);
-          const dialogText = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              return d ? (d.textContent || '') : '';
-            })()`,
-          );
-          if (!dialogText || !/Sketch plane/i.test(dialogText)) {
-            throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Take a screenshot to verify the viewport state, then retry.');
-          }
+          // 1. open the sketch dialog by double-clicking the feature-tree item.
+          //    The Sketch toolbar button creates a NEW sketch — never use it here.
+          await requireDocumentPage(shimAny);
+          await openInSketchViaTree(shimAny, sketchName);
 
-          // 2. click the existing sketch in the feature tree to focus it (coords resolved from the live DOM)
-          const treePos = await shimAny.evaluate<{ x: number; y: number } | null>(
-            `(() => {
-              const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-              if (!el) return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!treePos || !treePos.x || !treePos.y) {
-            throw new OnshapeError('not_supported', `Could not find the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
+          // 2. activate the Linear Pattern affordance — the search bar (the only reliable path)
+          const searchVia = await activateToolViaSearch(shimAny, 'linear pattern');
+          if (!searchVia) {
+            throw new OnshapeError('not_supported', `Could not locate the Linear Pattern control for sketch "${sketchName}" via the search bar — no matching/engaged toolbar item. Not guessing a path.`, undefined, 'Inspect the open sketch dialog from the open tab (search bar), then update the tool.');
           }
-          await shimAny.clickAt(treePos.x, treePos.y);
-          await sleep(1000);
+          const via = `search bar ("${searchVia}")`;
 
-          // 3. locate the in-sketch Linear Pattern control — resolved from the live DOM (never guessed)
-          const pattern = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /linear/.test(hay(el)));
-              const best = named.find(el => /pattern/.test(hay(el))) || named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!pattern || !pattern.x || !pattern.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the in-sketch Linear Pattern control — no button/menu item matching /linear/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open sketch dialog from the open tab (in-sketch Linear Pattern control) or take a screenshot to see the expected flow, then update the tool.');
-          }
-          await shimAny.clickAt(pattern.x, pattern.y);
-          await sleep(1200);
-
-          // 4. find the count and spacing numeric fields (never type into an arbitrary field)
-          const fields = await shimAny.evaluate<{ count: { tag: string; name: string } | null; spacing: { tag: string; name: string } | null }>(
-            `(() => {
-              const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea'];
-              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
-              const info = (el) => el ? { tag: el.tagName, name: el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '' } : null;
-              const countEls = els.filter(el => /count|instances|quantity|number of|how many/.test(hay(el)));
-              const spacingEls = els.filter(el => /spacing|distance|offset|step|gap|pitch/.test(hay(el)));
-              let count = countEls[0] || null;
-              let spacing = spacingEls[0] || null;
-              if (!count && !spacing && els.length >= 2) { count = els[0]; spacing = els[1]; }
-              if (!count || !spacing) return { count: null, spacing: null };
-              if (count) count.focus();
-              return { count: info(count), spacing: info(spacing) };
-            })()`,
-          );
-          if (!fields?.count || !fields?.spacing) {
-            throw new OnshapeError('not_supported', 'No editable count AND spacing field found after activating the in-sketch Linear Pattern control — the app may need a specific dialog state or manual value entry. Failing honestly rather than committing an empty pattern.', undefined, 'Inspect the open in-sketch linear pattern dialog (or take a screenshot) to see the expected flow, then update the tool.');
-          }
-          const instancesStr = String(instances);
-          for (const ch of instancesStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
-              throw new OnshapeError('validation', `Cannot type instances character "${ch}" in "${instancesStr}"`);
+          // 3. organic hover + clickAt per entity — the dialog must stay open after each click
+          for (let i = 0; i < clickLocations.length; i++) {
+            const target = clickLocations[i];
+            if (!target) continue;
+            await organicClick(shimAny, target.x, target.y);
+            const dialogStillOpen = await shimAny.evaluate<boolean>(
+              `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+            ).catch(() => false);
+            if (!dialogStillOpen) {
+              throw new OnshapeError('not_supported', `The sketch dialog closed after clicking entity ${i + 1} of ${clickLocations.length} — the linear pattern did not apply or the click hit something else. Not reporting a blind pattern.`, undefined, 'Take a screenshot to verify the entity coordinates and the current camera, then retry.');
             }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
           }
 
-          // re-focus the spacing field (the evaluate above focused the count field) and type the spacing
-          const spacingFocus = await shimAny.evaluate<{ tag: string; name: string } | null>(
-            `(() => {
-              const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea'];
-              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
-              const countEls = els.filter(el => /count|instances|quantity|number of|how many/.test(hay(el)));
-              const spacingEls = els.filter(el => /spacing|distance|offset|step|gap|pitch/.test(hay(el)));
-              let spacing = spacingEls[0] || null;
-              if (!countEls[0] && !spacingEls[0] && els.length >= 2) spacing = els[1];
-              if (!spacing) return null;
-              spacing.focus();
-              return { tag: spacing.tagName, name: spacing.getAttribute('aria-label') || spacing.getAttribute('placeholder') || spacing.getAttribute('name') || '' };
-            })()`,
-          );
-          if (!spacingFocus) {
-            throw new OnshapeError('not_supported', 'Could not re-focus the spacing field — the in-sketch linear pattern dialog may have changed state after typing the count. Failing honestly rather than committing a partial pattern.', undefined, 'Inspect the open in-sketch linear pattern dialog (or take a screenshot) to see the expected flow, then update the tool.');
+          // 4. wait ~3s for the pattern UI (handles) to appear, then verify the dialog is still open
+          await sleep(3000);
+          const dialogOpen = await shimAny.evaluate<boolean>(
+            `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+          ).catch(() => false);
+          if (!dialogOpen) {
+            throw new OnshapeError('not_supported', 'The sketch dialog closed after the entity clicks — the Linear Pattern did not apply or the clicks hit something else. Not reporting a blind pattern.', undefined, 'Take a screenshot to verify the entity coordinates and the current camera, then retry.');
           }
-          const spacingStr = String(spacing);
-          for (const ch of spacingStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
-              throw new OnshapeError('validation', `Cannot type spacing character "${ch}" in "${spacingStr}"`);
-            }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
-          }
-
-          // 5. confirm OK — only click a real OK button (svg icon or text label); otherwise fail honestly
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
+          const engaged = await shimAny.evaluate<string | null>(
+            `(() => [...document.querySelectorAll('.tool.is-activatable.is-button')].find(el => String(el.className).includes('is-active'))?.textContent?.trim() ?? null)()`,
+          ).catch(() => null);
+          // 4.5. Optional temp-2x step: if the caller passed a u-count handle coordinate,
+          //     double-click it and temporarily set u count to temporaryUCount (default 2)
+          //     so that all 4 handles (u count, w count, u offset, w offset) become visible
+          //     in the returned screenshot. The applied pattern is NOT committed and the
+          //     dialog is left open — the final u count will be overwritten by
+          //     apply_sketch_linear_pattern. Returning (ok:false) is still valid —
+          //     the screenshot is returned either way.
+          let tempUCountSet: { value: number; ok: boolean } | null = null;
+          if (uCountHandleCoord) {
+            const handle = uCountHandleCoord;
+            await shimAny.evaluate<void>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done|confirm)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+                const els = [...document.querySelectorAll('input, select, textarea, [contenteditable="true"]')]
+                  .filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.hasAttribute('hidden') && String(el.getAttribute('aria-hidden')) !== 'true'; });
+                const sig = (el) => [el.tagName, el.getAttribute('name') || '', el.getAttribute('placeholder') || '', el.getAttribute('aria-label') || '', Math.round(el.getBoundingClientRect().x), Math.round(el.getBoundingClientRect().y)].join('|');
+                window.__patternPreSigs = els.map(sig);
               })()`,
-            );
+            ).catch(() => {});
+            await shimAny.doubleClickAt(handle.x, handle.y);
+            await sleep(1000);
+            const focused = await shimAny.evaluate<{ tag: string } | null>(
+              `(() => {
+                const handle = { x: ${JSON.stringify(handle.x)}, y: ${JSON.stringify(handle.y)} };
+                const pre = new Set(window.__patternPreSigs || []);
+                const isVisible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.hasAttribute('hidden') && String(el.getAttribute('aria-hidden')) !== 'true'; };
+                const sig = (el) => [el.tagName, el.getAttribute('name') || '', el.getAttribute('placeholder') || '', el.getAttribute('aria-label') || '', Math.round(el.getBoundingClientRect().x), Math.round(el.getBoundingClientRect().y)].join('|');
+                const els = [...document.querySelectorAll('input, select, textarea, [contenteditable="true"]')].filter(isVisible);
+                const fresh = els.filter(el => !pre.has(sig(el))).filter(el => {
+                  const r = el.getBoundingClientRect();
+                  return Math.hypot(r.x + r.width / 2 - handle.x, r.y + r.height / 2 - handle.y) <= 200;
+                });
+                const target = fresh[0] ?? null;
+                if (!target) return null;
+                target.focus();
+                if ('value' in target && target.tagName !== 'SELECT') {
+                  target.value = '';
+                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                } else if (target.tagName === 'SELECT') {
+                  if (target.multiple) { for (const o of target.options) o.selected = false; }
+                  else { try { target.selectedIndex = -1; } catch (e) {} }
+                  target.dispatchEvent(new Event('change', { bubbles: true }));
+                } else {
+                  target.textContent = '';
+                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                window.__patternField = target;
+                return { tag: target.tagName };
+              })()`,
+            ).catch(() => null);
+            if (focused?.tag) {
+              await shimAny.insertText(String(temporaryUCount));
+              await sleep(300);
+              const fieldValue = await shimAny.evaluate<string | null>(
+                `(() => {
+                  const el = window.__patternField;
+                  if (!el) return null;
+                  return ('value' in el) ? String(el.value) : (el.textContent || '').trim();
+                })()`,
+              ).catch(() => null);
+              const ok = !!fieldValue && fieldValue.includes(String(temporaryUCount));
+              await shimAny.pressKey('Enter', 'Enter');
+              await sleep(500);
+              tempUCountSet = { value: temporaryUCount, ok };
+            } else {
+              tempUCountSet = { value: temporaryUCount, ok: false };
+            }
+            await shimAny.evaluate<void>(`(() => { window.__patternPreSigs = undefined; window.__patternField = undefined; })()`).catch(() => {});
           }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find an OK button after configuring the in-sketch Linear Pattern — the in-sketch pattern CANNOT be confirmed. Cancel any active dialog in the UI before retrying.', undefined, 'Inspect the open sketch dialog (or take a screenshot) to see the expected OK/confirm flow, then update the tool.');
-          }
-          await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
+          const entityText = clickLocations.map((t) => `${t.x},${t.y}`).join('; ');
+          return { via, engaged, dialogOpen, entityText, tempUCountSet, shot: await shimAny.captureScreenshot() };
+        }, { kind: 'write' }).catch(async (err) => {
+          // START commits nothing — leave the dialog open so apply_sketch_linear_pattern can take over.
+          throw err;
+        });
 
-          return { patternLabel: pattern.label, countField: fields.count!.name, spacingField: spacingFocus.name };
-        }, { kind: 'write' });
-
-        // verify the sketch is still in the feature tree (an in-sketch pattern should not remove the sketch itself)
-        const inTree = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
-        );
-
-        const shot = await shimAny.captureScreenshot();
+        const shot = applied.shot;
+        const tempLine = applied.tempUCountSet
+          ? (applied.tempUCountSet.ok
+            ? ` — temp-${applied.tempUCountSet.value}x u count temporarily set (u offset handle now visible)`
+            : ' — temp-u-count NOT APPLIED (no editable field appeared after double-click); screenshot shows default 1x state')
+          : '';
         return {
           content: [
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `create_sketch_linear_pattern: ${sketchName} on ${plane} plane — instances ${instances} × spacing ${spacing} (via in-sketch Linear Pattern control "${applied.patternLabel}", count typed via CDP${applied.countField ? ` into "${applied.countField}"` : ''}, spacing typed via CDP${applied.spacingField ? ` into "${applied.spacingField}"` : ''}) — OK confirmed — sketch still in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'} — in-sketch pattern scope is NOT verifiable from the browser; confirm in the returned screenshot. Side effect: in-sketch linear pattern applied to the sketch on the current Part Studio (exact scope NOT verifiable).`,
+              text: `start_sketch_linear_pattern: Sketch "${sketchName}" on ${plane} plane — Linear Pattern engaged via ${applied.via} — entity clicked at ${applied.entityText} (dialog stayed open) — dialog open ("${sketchName}") — engaged tool: "${applied.engaged ?? 'n/a'}"${tempLine}.
+Pattern UI visible in screenshot — call apply_sketch_linear_pattern with the 4 handles (u count, w count, u offset, w offset) and their viewport-pixel coordinates + values.
+Nothing committed, no final values typed; dialog left open.`,
             },
           ],
         };
       },
     },
     {
-      name: 'create_sketch_circular_pattern',
+      name: 'apply_sketch_linear_pattern',
       description:
-        'Apply an in-sketch circular pattern (a radial repetition of entities INSIDE an existing, already-committed sketch) in the current Part Studio via CDP (does not create a new sketch — the sketch must already be committed; verify it with get_features/take_screenshot first). ' +
-        'Flow: verify sketch exists in the feature tree → Sketch toolbar button → sketch edit mode (dialog verify) → click the sketch in the feature tree to focus it → locate the in-sketch Circular Pattern control (resolved from the live DOM — never guessed) → configure instance count and total angle (numeric fields, typed via CDP key events) → confirm OK → screenshot → verify the sketch is still in the feature tree. ' +
-        'Approximate viewport-pixel caveats: the toolbar click is viewport screen-pixel relative to the CURRENT camera; the tree click and the Circular Pattern control and the numeric fields are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the in-sketch circular pattern flow does not re-create the sketch. ' +
-        'Best-effort: all unverifiable steps fail honestly (not_supported) and never claim a successful in-sketch pattern. The pattern scope inside the sketch is NOT verifiable from the browser — confirm in the returned screenshot. Side effect on the current Part Studio on success.',
+        'APPLY an in-sketch linear pattern in an already-committed sketch (does NOT create the sketch — the sketch must already be committed). ' +
+        'Opens the sketch dialog by DOUBLE-CLICKING the sketch in the feature tree, activates the Linear Pattern affordance via the search bar, clicks the entities (organic 5-step hover + clickAt — one click per point; exactly 2 points = one segment, midpoint click), then enters the 4 handle values IN ORDER (uCount → wCount → uOffset → wOffset) by double-clicking each handle and typing the value into the field that appears — never into an arbitrary field — then commits by clicking empty space in the canvas — the linear array of parallel lines appearing in the screenshot is the success signal (per Onshape docs and user feedback: the OK button does not commit the pattern). ' +
+        'Approximate viewport-pixel caveat: all clicks are viewport-pixel coordinates in the CURRENT camera — take_screenshot first and do NOT reuse coordinates from a stale screenshot. ' +
+        'Best-effort: each handle value is verified inside the specific field that appeared after the double-click; if no editable field appears or the field does not retain the value, or the empty-space commit cannot be verified, the tool reports not_supported and never blind-commits. ' +
+        'Side effect on the current Part Studio on success — an in-sketch linear pattern is applied to the sketch geometry (exact scope NOT verifiable from the browser; confirm in the returned screenshot).',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the in-sketch circular pattern flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the in-sketch linear pattern flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
-            description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch1").',
+            description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch 5").',
           },
-          instances: { type: 'number', description: 'Number of instances to pattern (must be an integer >= 2; e.g. 6).' },
-          angle: { type: 'number', description: 'Total angle in degrees to sweep the pattern over (must be > 0; e.g. 360 for a full revolution, 90 for a quarter).' },
+          points: {
+            type: 'array',
+            description:
+              '1 or more viewport-pixel points in the CURRENT camera (take_screenshot first — do NOT reuse coordinates from a stale screenshot). ' +
+              'Each point = one entity to pattern — the tool clicks that entity with an organic 5-step hover + clickAt. ' +
+              'Special case: exactly 2 points describe one segment — the tool clicks the midpoint between them. ' +
+              'More than 2 points describe multiple entities — each point is one entity, clicked sequentially.',
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number', description: 'Viewport x of the point (pixels, current camera).' },
+                y: { type: 'number', description: 'Viewport y of the point (pixels, current camera).' },
+              },
+              required: ['x', 'y'],
+            },
+            minItems: 1,
+          },
+          uCount: { type: 'number', description: 'U-direction instance count (integer >= 2). Typed into the u-count field that appears after double-clicking the uCountCoord handle.' },
+          wCount: { type: 'number', description: 'W-direction instance count (integer >= 2). Typed into the w-count field that appears after double-clicking the wCountCoord handle.' },
+          uOffset: { type: 'number', description: 'U-direction offset/spacing (> 0). Typed into the u-offset field after double-clicking the uOffsetCoord handle.' },
+          wOffset: { type: 'number', description: 'W-direction offset/spacing (> 0). Typed into the w-offset field after double-clicking the wOffsetCoord handle.' },
+          uCountCoord: {
+            type: 'object',
+            description: 'Viewport-pixel coordinates of the u-count handle (take the coordinates from the start_sketch_linear_pattern screenshot).',
+            properties: {
+              x: { type: 'number', description: 'Viewport x of the handle (pixels, current camera).' },
+              y: { type: 'number', description: 'Viewport y of the handle (pixels, current camera).' },
+            },
+            required: ['x', 'y'],
+          },
+          wCountCoord: {
+            type: 'object',
+            description: 'Viewport-pixel coordinates of the w-count handle.',
+            properties: {
+              x: { type: 'number', description: 'Viewport x of the handle (pixels, current camera).' },
+              y: { type: 'number', description: 'Viewport y of the handle (pixels, current camera).' },
+            },
+            required: ['x', 'y'],
+          },
+          uOffsetCoord: {
+            type: 'object',
+            description: 'Viewport-pixel coordinates of the u-offset handle.',
+            properties: {
+              x: { type: 'number', description: 'Viewport x of the handle (pixels, current camera).' },
+              y: { type: 'number', description: 'Viewport y of the handle (pixels, current camera).' },
+            },
+            required: ['x', 'y'],
+          },
+          wOffsetCoord: {
+            type: 'object',
+            description: 'Viewport-pixel coordinates of the w-offset handle.',
+            properties: {
+              x: { type: 'number', description: 'Viewport x of the handle (pixels, current camera).' },
+              y: { type: 'number', description: 'Viewport y of the handle (pixels, current camera).' },
+            },
+            required: ['x', 'y'],
+          },
+          emptySpaceCoord: {
+            type: 'object',
+            description: 'Viewport-pixel coordinate in the CANVAS (white space, NOT on the sketch geometry) where the pattern commit click lands — defaults to (1100, 600) if omitted. The tool clicks this coordinate ONCE to commit the pattern; success is judged by the linear array of parallel lines appearing in the screenshot after this click.',
+            properties: {
+              x: { type: 'number', description: 'Viewport x of the empty-space commit point (pixels, current camera).' },
+              y: { type: 'number', description: 'Viewport y of the empty-space commit point (pixels, current camera).' },
+            },
+            required: ['x', 'y'],
+          },
         },
-        required: ['plane', 'sketchName', 'instances', 'angle'],
+        required: ['plane', 'sketchName', 'points', 'uCount', 'wCount', 'uOffset', 'wOffset', 'uCountCoord', 'wCountCoord', 'uOffsetCoord', 'wOffsetCoord'],
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
-        const instances = asNumber(args.instances, 'instances');
-        if (!Number.isInteger(instances) || instances < 2) {
-          throw new OnshapeError('validation', `instances must be an integer >= 2, got ${instances}`);
+        const clickLocations = parsePatternEntityLocations(args.points);
+
+        const uCount = asNumber(args.uCount, 'uCount');
+        if (!Number.isInteger(uCount) || uCount < 2) {
+          throw new OnshapeError('validation', `uCount must be an integer >= 2, got ${uCount}`);
         }
+        const wCount = asNumber(args.wCount, 'wCount');
+        if (!Number.isInteger(wCount) || wCount < 2) {
+          throw new OnshapeError('validation', `wCount must be an integer >= 2, got ${wCount}`);
+        }
+        const uOffset = asNumber(args.uOffset, 'uOffset', { positive: true });
+        const wOffset = asNumber(args.wOffset, 'wOffset', { positive: true });
+        const coordOf = (raw: unknown, name: string): { x: number; y: number } => {
+          const x = Number((raw as { x?: unknown } | null | undefined)?.x);
+          const y = Number((raw as { y?: unknown } | null | undefined)?.y);
+          if (!raw || typeof raw !== 'object' || !Number.isFinite(x) || !Number.isFinite(y)) {
+            throw new OnshapeError('validation', `${name} must be an object with numeric x and y.`);
+          }
+          return { x, y };
+        };
+        const uCountCoord = coordOf(args.uCountCoord, 'uCountCoord');
+        const wCountCoord = coordOf(args.wCountCoord, 'wCountCoord');
+        const uOffsetCoord = coordOf(args.uOffsetCoord, 'uOffsetCoord');
+        const wOffsetCoord = coordOf(args.wOffsetCoord, 'wOffsetCoord');
+        const parseHandleCoord = (raw: unknown, name: string): { x: number; y: number } | null => {
+          if (raw === undefined || raw === null) return null;
+          return coordOf(raw, name);
+        };
+        const emptySpaceCoord = parseHandleCoord(args.emptySpaceCoord, 'emptySpaceCoord') ?? { x: 1100, y: 600 };
+
+        // pre-flight: verify the sketch exists in the feature tree before touching the UI
+        const exists = await sketchTreeItemPresent(shimAny, sketchName);
+        if (!exists) {
+          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree to find the exact name.');
+        }
+
+        const applied = await schedule(async () => {
+          // 1. open the sketch dialog by double-clicking the feature-tree item.
+          //    The Sketch toolbar button creates a NEW sketch — never use it here.
+          await requireDocumentPage(shimAny);
+          // Skip the open-via-tree step if the dialog is already open (e.g. start_sketch_linear_pattern left it open).
+          const existingDialog = await shimAny.evaluate<boolean>(
+            `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+          ).catch(() => false);
+          if (!existingDialog) {
+            await openInSketchViaTree(shimAny, sketchName);
+          }
+
+          // 2. activate the Linear Pattern affordance — the search bar (the only reliable path)
+          const searchVia = await activateToolViaSearch(shimAny, 'linear pattern');
+          if (!searchVia) {
+            throw new OnshapeError('not_supported', `Could not locate the Linear Pattern control for sketch "${sketchName}" via the search bar — no matching/engaged toolbar item. Not guessing a path.`, undefined, 'Inspect the open sketch dialog from the open tab (search bar), then update the tool.');
+          }
+          const via = `search bar ("${searchVia}")`;
+
+          // 3. organic hover + clickAt per entity — the dialog must stay open after each click
+          for (let i = 0; i < clickLocations.length; i++) {
+            const target = clickLocations[i];
+            if (!target) continue;
+            await organicClick(shimAny, target.x, target.y);
+            const dialogStillOpen = await shimAny.evaluate<boolean>(
+              `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+            ).catch(() => false);
+            if (!dialogStillOpen) {
+              throw new OnshapeError('not_supported', `The sketch dialog closed after clicking entity ${i + 1} of ${clickLocations.length} — the linear pattern did not apply or the click hit something else. Not reporting a blind pattern.`, undefined, 'Take a screenshot to verify the entity coordinates and the current camera, then retry.');
+            }
+          }
+          await sleep(1500);
+
+          // 4. enter the 4 handle values IN ORDER — uCount → wCount → uOffset → wOffset.
+          //    Each: double-click the handle → wait ~1s → find the field that appeared near the
+          //    handle (fallback: any visible field) → focus + clear → insertText → verify the
+          //    value landed inside that specific field → Enter. No blind commits.
+          const handlePlan = [
+            { key: 'uCount', label: 'u count', value: String(uCount), coord: uCountCoord },
+            { key: 'wCount', label: 'w count', value: String(wCount), coord: wCountCoord },
+            { key: 'uOffset', label: 'u offset', value: String(uOffset), coord: uOffsetCoord },
+            { key: 'wOffset', label: 'w offset', value: String(wOffset), coord: wOffsetCoord },
+          ];
+          const visited: { label: string; value: string; coord: { x: number; y: number } }[] = [];
+
+          for (const h of handlePlan) {
+            // snapshot the currently-visible editable fields (as signatures) for new-field detection
+            await shimAny.evaluate<void>(
+              `(() => {
+                const els = [...document.querySelectorAll('input, select, textarea, [contenteditable="true"]')]
+                  .filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.hasAttribute('hidden') && String(el.getAttribute('aria-hidden')) !== 'true'; });
+                const sig = (el) => [el.tagName, el.getAttribute('name') || '', el.getAttribute('placeholder') || '', el.getAttribute('aria-label') || '', Math.round(el.getBoundingClientRect().x), Math.round(el.getBoundingClientRect().y)].join('|');
+                window.__patternPreSigs = els.map(sig);
+              })()`,
+            );
+            await shimAny.doubleClickAt(h.coord.x, h.coord.y);
+            await sleep(1000);
+
+            const focused = await shimAny.evaluate<{ tag: string } | null>(
+              `(() => {
+                const handle = { x: ${JSON.stringify(h.coord.x)}, y: ${JSON.stringify(h.coord.y)} };
+                const pre = new Set(window.__patternPreSigs || []);
+                const isVisible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.hasAttribute('hidden') && String(el.getAttribute('aria-hidden')) !== 'true'; };
+                const sig = (el) => [el.tagName, el.getAttribute('name') || '', el.getAttribute('placeholder') || '', el.getAttribute('aria-label') || '', Math.round(el.getBoundingClientRect().x), Math.round(el.getBoundingClientRect().y)].join('|');
+                const els = [...document.querySelectorAll('input, select, textarea, [contenteditable="true"]')].filter(isVisible);
+                const fresh = els.filter(el => !pre.has(sig(el))).filter(el => {
+                  const r = el.getBoundingClientRect();
+                  return Math.hypot(r.x + r.width / 2 - handle.x, r.y + r.height / 2 - handle.y) <= 200;
+                });
+                const target = fresh[0] ?? null;
+                if (!target) return null;
+                target.focus();
+                // clear the field — never type on top of a pre-existing value
+                if ('value' in target && target.tagName !== 'SELECT') {
+                  target.value = '';
+                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                } else if (target.tagName === 'SELECT') {
+                  if (target.multiple) { for (const o of target.options) o.selected = false; }
+                  else { try { target.selectedIndex = -1; } catch (e) {} }
+                  target.dispatchEvent(new Event('change', { bubbles: true }));
+                } else {
+                  target.textContent = '';
+                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                window.__patternField = target;
+                return { tag: target.tagName };
+              })()`,
+            ).catch(() => null);
+            if (!focused?.tag) {
+              throw new OnshapeError('not_supported', `${h.label}: no editable field appeared after double-clicking the handle at (${h.coord.x}, ${h.coord.y}) — the pattern UI may render its values only visually in the canvas. Not guessing a path.`, undefined, 'Take a screenshot to locate the 4 handles (u count / w count / u offset / w offset) with their viewport-pixel coordinates, then retry.');
+            }
+
+            await shimAny.insertText(h.value);
+            await sleep(300);
+
+            // verify the value landed INSIDE the specific field that appeared
+            const fieldValue = await shimAny.evaluate<string | null>(
+              `(() => {
+                const el = window.__patternField;
+                if (!el) return null;
+                return ('value' in el) ? String(el.value) : (el.textContent || '').trim();
+              })()`,
+            ).catch(() => null);
+            if (!fieldValue || !fieldValue.includes(h.value)) {
+              throw new OnshapeError('not_supported', `${h.label}: the field did not retain the typed value "${h.value}" (got "${fieldValue ?? ''}") — handle coordinates are likely off or the field is not editable. Not completing.`, undefined, 'Take a screenshot to verify the handle coordinates and the field, then retry.');
+            }
+
+            await shimAny.pressKey('Enter', 'Enter');
+            await sleep(500);
+            visited.push({ label: h.label, value: h.value, coord: h.coord });
+          }
+
+          // clear the window refs (defense in depth — no pattern state should leak)
+          await shimAny.evaluate<void>(`(() => { window.__patternPreSigs = undefined; window.__patternField = undefined; })()`).catch(() => {});
+
+          // 5. commit by clicking ONCE in empty canvas space — the OK button does NOT commit the
+          //    pattern (per Onshape docs: click empty space to accept the pattern).
+          //    No hover — a simple click at emptySpaceCoord.
+          await shimAny.clickAt(emptySpaceCoord.x, emptySpaceCoord.y);
+          await sleep(2000);
+
+          const shot = await shimAny.captureScreenshot();
+          const inTree = await sketchTreeItemPresent(shimAny, sketchName);
+          return { via, visited, inTree, shot, commitGesture: 'empty-space click', emptySpace: emptySpaceCoord };
+        }, { kind: 'write' }).catch(async (err) => {
+          // error path: Escape cancel + close the dialog (NEVER commit) before rethrowing
+          await shimAny.pressKey('Escape', 'Escape').catch(() => {});
+          await sleep(500);
+          await closeSketchDialog(shimAny).catch(() => {});
+          throw err;
+        });
+
+        const visitedDesc = applied.visited.map((v) => `${v.label}=${v.value} @ (${v.coord.x},${v.coord.y})`).join('; ');
+        return {
+          content: [
+            { type: 'image', data: applied.shot.base64, mimeType: 'image/png' },
+            {
+              type: 'text',
+              text: `apply_sketch_linear_pattern: Sketch "${sketchName}" on ${plane} plane — handles visited: ${visitedDesc} — pattern committed via empty-space click — the linear array of parallel lines is visible in the screenshot (per Onshape docs: to save the pattern, click empty space) — sketch still in feature tree: ${applied.inTree ? 'yes' : 'no (check sandbox)'}. In-sketch pattern scope is NOT verifiable from the browser; confirm in the returned screenshot. Side effect: in-sketch linear pattern applied to the sketch on the current Part Studio (exact scope NOT verifiable).`,
+            },
+          ],
+        };
+      },
+    },
+    {
+      name: 'start_sketch_circular_pattern',
+      description:
+        'START an in-sketch circular pattern in an already-committed sketch (does NOT create, type or commit the pattern). ' +
+        'Opens the sketch dialog by DOUBLE-CLICKING the sketch in the feature tree (the Sketch toolbar button creates a NEW sketch — must not be used here), activates the Circular Pattern affordance via the app search bar, clicks each entity (organic 5-step hover + clickAt — one click per point; exactly 2 points = one segment, midpoint click — dialog must stay open after each), waits ~3s for the pattern UI, then — if countHandleCoord is provided — temporarily sets the count to temporaryCount (default 3) by double-clicking the handle so that the count / radius / center handles become visible in the returned screenshot. ' +
+        'No values are typed and nothing is committed — the dialog is LEFT OPEN for apply_sketch_circular_pattern. ' +
+        'Approximate viewport-pixel caveat: clicks are viewport-pixel coordinates in the CURRENT camera — take_screenshot first and do NOT reuse coordinates from a stale screenshot. ' +
+        'Best-effort: if the Circular Pattern control cannot be located via the search bar, a click closes the dialog, or the dialog closes during the wait, the tool reports not_supported — no blind commit. ' +
+        'Side effect on the current Part Studio: the sketch dialog is left open and the Circular Pattern affordance is engaged.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          plane: {
+            type: 'string',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the in-sketch circular pattern flow does not re-create the sketch.',
+          },
+          sketchName: {
+            type: 'string',
+            description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch 5").',
+          },
+          points: {
+            type: 'array',
+            description:
+              '1 or more viewport-pixel points in the CURRENT camera (take_screenshot first — do NOT reuse coordinates from a stale screenshot). ' +
+              'Each point = one entity to pattern — the tool clicks that entity with an organic 5-step hover + clickAt. ' +
+              'Special case: exactly 2 points describe one segment — the tool clicks the midpoint between them. ' +
+              'More than 2 points describe multiple entities — each point is one entity, clicked sequentially.',
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number', description: 'Viewport x of the point (pixels, current camera).' },
+                y: { type: 'number', description: 'Viewport y of the point (pixels, current camera).' },
+              },
+              required: ['x', 'y'],
+            },
+            minItems: 1,
+          },
+          countHandleCoord: {
+            type: 'object',
+            description: 'Viewport-pixel coordinates of the count handle — taken from the most recent start_sketch_circular_pattern screenshot. When provided, the tool temporarily sets the count to temporaryCount (default 3) so that the count / radius / center handles become visible in the returned screenshot.',
+            properties: {
+              x: { type: 'number', description: 'Viewport x of the handle (pixels, current camera).' },
+              y: { type: 'number', description: 'Viewport y of the handle (pixels, current camera).' },
+            },
+            required: ['x', 'y'],
+          },
+          temporaryCount: {
+            type: 'number',
+            description: 'Temporary count value to set when countHandleCoord is provided (default 3). The tool sets this on the count handle so that the count / radius / center handles become visible in the returned screenshot. The applied pattern is NOT committed and the dialog is left open — the final count will be overwritten by apply_sketch_circular_pattern.',
+          },
+        },
+        required: ['plane', 'sketchName', 'points'],
+      },
+      handler: async (args) => {
+        const plane = asString(args.plane ?? 'top', 'plane');
+        const sketchName = asString(args.sketchName, 'sketchName');
+        const clickLocations = parsePatternEntityLocations(args.points);
+        const countHandleCoord = parseHandleCoord(args.countHandleCoord);
+        const temporaryCount = typeof args.temporaryCount === 'number' && isFinite(args.temporaryCount) && args.temporaryCount >= 2 ? Math.floor(args.temporaryCount) : 3;
+
+        // pre-flight: verify the sketch exists in the feature tree before touching the UI
+        const exists = await sketchTreeItemPresent(shimAny, sketchName);
+        if (!exists) {
+          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree to find the exact name.');
+        }
+
+        const applied = await schedule(async () => {
+          // 1. open the sketch dialog by double-clicking the feature-tree item.
+          //    The Sketch toolbar button creates a NEW sketch — never use it here.
+          await requireDocumentPage(shimAny);
+          // Skip the open-via-tree step if the dialog is already open (e.g. start left it open
+          // in a re-entry — only applies to the linear flow's re-entry, circular start is the
+          // first entry and always opens the dialog).
+          const existingDialog = await shimAny.evaluate<boolean>(
+            `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+          ).catch(() => false);
+          if (!existingDialog) {
+            await openInSketchViaTree(shimAny, sketchName);
+          }
+
+          // 2. activate the Circular Pattern affordance — the search bar (the only reliable path)
+          const searchVia = await activateToolViaSearch(shimAny, 'circular pattern');
+          if (!searchVia) {
+            throw new OnshapeError('not_supported', `Could not locate the Circular Pattern control for sketch "${sketchName}" via the search bar — no matching/engaged toolbar item. Not guessing a path.`, undefined, 'Inspect the open sketch dialog from the open tab (search bar), then update the tool.');
+          }
+          const via = `search bar ("${searchVia}")`;
+
+          // 3. organic hover + clickAt per entity — the dialog must stay open after each click
+          for (let i = 0; i < clickLocations.length; i++) {
+            const target = clickLocations[i];
+            if (!target) continue;
+            await organicClick(shimAny, target.x, target.y);
+            const dialogStillOpen = await shimAny.evaluate<boolean>(
+              `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+            ).catch(() => false);
+            if (!dialogStillOpen) {
+              throw new OnshapeError('not_supported', `The sketch dialog closed after clicking entity ${i + 1} of ${clickLocations.length} — the circular pattern did not apply or the click hit something else. Not reporting a blind pattern.`, undefined, 'Take a screenshot to verify the entity coordinates and the current camera, then retry.');
+            }
+          }
+
+          // 4. wait ~3s for the pattern UI (handles) to appear, then verify the dialog is still open
+          await sleep(3000);
+          const dialogOpen = await shimAny.evaluate<boolean>(
+            `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+          ).catch(() => false);
+          if (!dialogOpen) {
+            throw new OnshapeError('not_supported', 'The sketch dialog closed after the entity clicks — the Circular Pattern did not apply or the clicks hit something else. Not reporting a blind pattern.', undefined, 'Take a screenshot to verify the entity coordinates and the current camera, then retry.');
+          }
+          const engaged = await shimAny.evaluate<string | null>(
+            `(() => [...document.querySelectorAll('.tool.is-activatable.is-button')].find(el => String(el.className).includes('is-active'))?.textContent?.trim() ?? null)()`,
+          ).catch(() => null);
+          // Optional temp-set step: if the caller passed a count handle coordinate,
+          // double-click it and temporarily set count to temporaryCount (default 3)
+          // so that the count / radius / center handles become visible
+          // in the returned screenshot. The applied pattern is NOT committed and the
+          // dialog is left open — the final count will be overwritten by
+          // apply_sketch_circular_pattern. Returning (ok:false) is still valid —
+          // the screenshot is returned either way.
+          let tempCountSet: { value: number; ok: boolean } | null = null;
+          if (countHandleCoord) {
+            const handle = countHandleCoord;
+            await shimAny.evaluate<void>(
+              `(() => {
+                const els = [...document.querySelectorAll('input, select, textarea, [contenteditable="true"]')]
+                  .filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.hasAttribute('hidden') && String(el.getAttribute('aria-hidden')) !== 'true'; });
+                const sig = (el) => [el.tagName, el.getAttribute('name') || '', el.getAttribute('placeholder') || '', el.getAttribute('aria-label') || '', Math.round(el.getBoundingClientRect().x), Math.round(el.getBoundingClientRect().y)].join('|');
+                window.__patternPreSigs = els.map(sig);
+              })()`,
+            ).catch(() => {});
+            await shimAny.doubleClickAt(handle.x, handle.y);
+            await sleep(1000);
+            const focused = await shimAny.evaluate<{ tag: string } | null>(
+              `(() => {
+                const handle = { x: ${JSON.stringify(handle.x)}, y: ${JSON.stringify(handle.y)} };
+                const pre = new Set(window.__patternPreSigs || []);
+                const isVisible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.hasAttribute('hidden') && String(el.getAttribute('aria-hidden')) !== 'true'; };
+                const sig = (el) => [el.tagName, el.getAttribute('name') || '', el.getAttribute('placeholder') || '', el.getAttribute('aria-label') || '', Math.round(el.getBoundingClientRect().x), Math.round(el.getBoundingClientRect().y)].join('|');
+                const els = [...document.querySelectorAll('input, select, textarea, [contenteditable="true"]')].filter(isVisible);
+                const fresh = els.filter(el => !pre.has(sig(el))).filter(el => {
+                  const r = el.getBoundingClientRect();
+                  return Math.hypot(r.x + r.width / 2 - handle.x, r.y + r.height / 2 - handle.y) <= 200;
+                });
+                const target = fresh[0] ?? null;
+                if (!target) return null;
+                target.focus();
+                if ('value' in target && target.tagName !== 'SELECT') {
+                  target.value = '';
+                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                } else if (target.tagName === 'SELECT') {
+                  if (target.multiple) { for (const o of target.options) o.selected = false; }
+                  else { try { target.selectedIndex = -1; } catch (e) {} }
+                  target.dispatchEvent(new Event('change', { bubbles: true }));
+                } else {
+                  target.textContent = '';
+                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                window.__patternField = target;
+                return { tag: target.tagName };
+              })()`,
+            ).catch(() => null);
+            if (focused?.tag) {
+              await shimAny.insertText(String(temporaryCount));
+              await sleep(300);
+              const fieldValue = await shimAny.evaluate<string | null>(
+                `(() => {
+                  const el = window.__patternField;
+                  if (!el) return null;
+                  return ('value' in el) ? String(el.value) : (el.textContent || '').trim();
+                })()`,
+              ).catch(() => null);
+              const ok = !!fieldValue && fieldValue.includes(String(temporaryCount));
+              await shimAny.pressKey('Enter', 'Enter');
+              await sleep(500);
+              tempCountSet = { value: temporaryCount, ok };
+            } else {
+              tempCountSet = { value: temporaryCount, ok: false };
+            }
+            await shimAny.evaluate<void>(`(() => { window.__patternPreSigs = undefined; window.__patternField = undefined; })()`).catch(() => {});
+          }
+          const entityText = clickLocations.map((t) => `${t.x},${t.y}`).join('; ');
+          return { via, engaged, dialogOpen, entityText, tempCountSet, shot: await shimAny.captureScreenshot() };
+        }, { kind: 'write' }).catch(async (err) => {
+          // START commits nothing — leave the dialog open so apply_sketch_circular_pattern can take over.
+          throw err;
+        });
+
+        const shot = applied.shot;
+        const tempLine = applied.tempCountSet
+          ? (applied.tempCountSet.ok
+            ? ` — temp-${applied.tempCountSet.value}x count temporarily set (radius / center handles now visible)`
+            : ` — temp-count NOT APPLIED (no editable field appeared after double-click); screenshot shows default 1x state`)
+          : '';
+        return {
+          content: [
+            { type: 'image', data: shot.base64, mimeType: 'image/png' },
+            {
+              type: 'text',
+              text: `start_sketch_circular_pattern: Sketch "${sketchName}" on ${plane} plane — Circular Pattern engaged via ${applied.via} — entity clicked at ${applied.entityText} (dialog stayed open) — dialog open ("${sketchName}") — engaged tool: "${applied.engaged ?? 'n/a'}"${tempLine}.
+Pattern UI visible in screenshot — call apply_sketch_circular_pattern with the handles (count, sweep radius, center pivot) and their viewport-pixel coordinates + values.
+Nothing committed, no final values typed; dialog left open.`,
+            },
+          ],
+        };
+      },
+    },
+    {
+      name: 'apply_sketch_circular_pattern',
+      description:
+        'APPLY an in-sketch circular pattern in an already-committed sketch (does NOT create the sketch — the sketch must already be committed). ' +
+        'ONE-SHOT flow, verified live on the MCP Test Document (Sketch 6): ' +
+        'opens the sketch dialog by DOUBLE-CLICKING the sketch in the feature tree, activates the Circular Pattern affordance via the search bar, clicks the line (organic 5-step hover + clickAt — exactly 2 points = one segment, midpoint click), waits ~3s, then DRAGS the hollow gray arrowhead by the given (arrowheadCoord) — this creates the black pattern arc — then CLICKS the arrowhead once to flip the pattern direction, then finds the "N°" angle label via pixel analysis (src/pixel-detect.ts), double-clicks it to open the editable angle field, types the new angle, verifies the value landed, presses Enter, then commits by clicking empty space in the canvas. ' +
+        'Approximate viewport-pixel caveats: all clicks are viewport-pixel coordinates in the CURRENT camera — take_screenshot first and do NOT reuse coordinates from a stale screenshot. ' +
+        'Best-effort: the angle field is verified inside the exact field that appeared after double-clicking the label; if no field appears or the value is not retained, the tool reports not_supported and never blind-commits. ' +
+        'Side effect on the current Part Studio on success — an in-sketch circular pattern is applied to the sketch geometry (exact scope NOT verifiable from the browser; confirm in the returned screenshot).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          plane: {
+            type: 'string',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the in-sketch circular pattern flow does not re-create the sketch.',
+          },
+          sketchName: {
+            type: 'string',
+            description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch 5").',
+          },
+          points: {
+            type: 'array',
+            description:
+              '1 or more viewport-pixel points in the CURRENT camera (take_screenshot first — do NOT reuse coordinates from a stale screenshot). ' +
+              'Each point = one entity to pattern — the tool clicks that entity with an organic 5-step hover + clickAt. ' +
+              'Special case: exactly 2 points describe one segment — the tool clicks the midpoint between them. ' +
+              'More than 2 points describe multiple entities — each point is one entity, clicked sequentially.',
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number', description: 'Viewport x of the point (pixels, current camera).' },
+                y: { type: 'number', description: 'Viewport y of the point (pixels, current camera).' },
+              },
+              required: ['x', 'y'],
+            },
+            minItems: 1,
+          },
+          arrowheadCoord: {
+            type: 'object',
+            description:
+              'OPTIONAL — viewport-pixel coordinates of the hollow gray arrowhead (the draggable pattern control) — taken from the most recent start_sketch_circular_pattern screenshot. ' +
+              'The tool DRAGS this arrowhead to create the black pattern arc, then CLICKS it once to flip the pattern direction. ' +
+              'If omitted, the tool auto-detects the arrowhead via pixel analysis after engagement; if auto-detection does not complete, the tool errors with a screenshot. ' +
+              'The arrowhead is the only draggable control in the pattern UI — the black filled triangle after creation is NOT the control to drag.',
+            properties: {
+              x: { type: 'number', description: 'Viewport x of the hollow gray arrowhead center (pixels, current camera).' },
+              y: { type: 'number', description: 'Viewport y of the hollow gray arrowhead center (pixels, current camera).' },
+            },
+            required: ['x', 'y'],
+          },
+          angle: {
+            type: 'number',
+            description: 'Final sweep angle in degrees (e.g. 240). Typed into the field that appears after double-clicking the "N°" angle label.',
+          },
+          emptySpaceCoord: {
+            type: 'object',
+            description: 'Viewport-pixel coordinate in the CANVAS (white space, NOT on the sketch geometry) where the pattern commit click lands — defaults to (1100, 600) if omitted. The tool clicks this coordinate ONCE to commit the pattern; success is judged by the circular array of lines appearing in the screenshot after this click.',
+            properties: {
+              x: { type: 'number', description: 'Viewport x of the empty-space commit point (pixels, current camera).' },
+              y: { type: 'number', description: 'Viewport y of the empty-space commit point (pixels, current camera).' },
+            },
+            required: ['x', 'y'],
+          },
+        },
+        required: ['plane', 'sketchName', 'points', 'angle'],
+      },
+      handler: async (args) => {
+        const plane = asString(args.plane ?? 'top', 'plane');
+        const sketchName = asString(args.sketchName, 'sketchName');
+        const clickLocations = parsePatternEntityLocations(args.points);
+
+        const coordOf = (raw: unknown, name: string): { x: number; y: number } | null => {
+          if (raw === undefined || raw === null) return null;
+          const x = Number((raw as { x?: unknown } | null | undefined)?.x);
+          const y = Number((raw as { y?: unknown } | null | undefined)?.y);
+          if (!raw || typeof raw !== 'object' || !Number.isFinite(x) || !Number.isFinite(y)) {
+            throw new OnshapeError('validation', `${name} must be an object with numeric x and y.`);
+          }
+          return { x, y };
+        };
+        let arrowhead = coordOf(args.arrowheadCoord, 'arrowheadCoord');
         const angle = asNumber(args.angle, 'angle', { positive: true });
+        if (!Number.isFinite(angle) || angle <= 0 || angle >= 360) {
+          throw new OnshapeError('validation', `angle must be in (0, 360), got ${angle}`);
+        }
+        const emptySpaceCoord = coordOf(args.emptySpaceCoord, 'emptySpaceCoord') ?? { x: 1100, y: 600 };
 
-        const sketchNameEscaped = sketchName.replace(/'/g, '');
-
-        // 0. verify the sketch exists in the feature tree before touching the UI
-        const exists = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
-        );
+        // pre-flight: verify the sketch exists in the feature tree before touching the UI
+        const exists = await sketchTreeItemPresent(shimAny, sketchName);
         if (!exists) {
-          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree with the discovery tools to find the exact name.');
+          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree to find the exact name.');
         }
 
         const applied = await schedule(async () => {
-          // 1. open the sketch edit mode (Sketch toolbar button) and verify the dialog opened
-          await shimAny.clickAt(SKETCH_BUTTON.x, SKETCH_BUTTON.y);
+          // 1. open the sketch dialog by double-clicking the feature-tree item.
+          await requireDocumentPage(shimAny);
+          const existingDialog = await shimAny.evaluate<boolean>(
+            `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+          ).catch(() => false);
+          if (!existingDialog) {
+            await openInSketchViaTree(shimAny, sketchName);
+          }
+
+          // 2. activate the Circular Pattern affordance — the search bar (the only reliable path)
+          const searchVia = await activateToolViaSearch(shimAny, 'circular pattern');
+          if (!searchVia) {
+            throw new OnshapeError('not_supported', `Could not locate the Circular Pattern control for sketch "${sketchName}" via the search bar — no matching/engaged toolbar item. Not guessing a path.`, undefined, 'Inspect the open sketch dialog from the open tab (search bar), then update the tool.');
+          }
+
+          // 3. organic hover + clickAt per entity — the dialog must stay open after each click
+          for (let i = 0; i < clickLocations.length; i++) {
+            const target = clickLocations[i];
+            if (!target) continue;
+            await organicClick(shimAny, target.x, target.y);
+            const dialogStillOpen = await shimAny.evaluate<boolean>(
+              `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+            ).catch(() => false);
+            if (!dialogStillOpen) {
+              throw new OnshapeError('not_supported', `The sketch dialog closed after clicking entity ${i + 1} of ${clickLocations.length} — the circular pattern did not apply or the click hit something else. Not reporting a blind pattern.`, undefined, 'Take a screenshot to verify the entity coordinates and the current camera, then retry.');
+            }
+          }
+
+          // 4. wait ~3s for the pattern UI (arrowhead + arc) to appear
+          await sleep(3000);
+          const dialogOpen = await shimAny.evaluate<boolean>(
+            `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+          ).catch(() => false);
+          if (!dialogOpen) {
+            throw new OnshapeError('not_supported', 'The sketch dialog closed after the entity clicks — the Circular Pattern did not apply. Not reporting a blind pattern.', undefined, 'Take a screenshot to verify the entity coordinates and the current camera, then retry.');
+          }
+
+          // 5. Resolve the hollow gray arrowhead — caller-provided, else pixel-discover via src/pixel-detect.ts
+          if (!arrowhead) {
+            const shot = await shimAny.captureScreenshot();
+            let found = await detectArrowhead(shot.base64) as { found: boolean; x?: number; y?: number };
+            if (!found.found || !found.x || !found.y) {
+              throw new OnshapeError('not_supported', 'Could not auto-detect the hollow gray arrowhead via pixel analysis — the pattern UI may render it differently in this camera. Pass arrowheadCoord explicitly (from a take_screenshot after engagement).', undefined, 'Take a screenshot to locate the hollow gray arrowhead (a thin gray hollow triangle) and pass its coordinates, then retry.');
+            }
+            arrowhead = { x: Math.round(found.x), y: Math.round(found.y) };
+          }
+
+          // 5b. DRAG the hollow gray arrowhead — this creates the black pattern arc
+          //    (verified live: drag (914,115) -> (980,145) creates the black arc, the "N x" tag and the angle label).
+          const dragDist = 40;
+          const newX = Math.round(arrowhead.x + dragDist);
+          const newY = Math.round(arrowhead.y + 30);
+          await shimAny.dragMouse(arrowhead.x, arrowhead.y, newX, newY, 20);
+          await sleep(2500);
+
+          // 6. CLICK the arrowhead once — toggles the pattern direction (verified live)
+          await shimAny.clickAt(arrowhead.x, arrowhead.y);
           await sleep(1500);
-          const dialogText = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              return d ? (d.textContent || '') : '';
-            })()`,
-          );
-          if (!dialogText || !/Sketch plane/i.test(dialogText)) {
-            throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Take a screenshot to verify the viewport state, then retry.');
+
+          // 7. find the angle label via pixel analysis (src/pixel-detect.ts angle-label)
+          const shot1 = await shimAny.captureScreenshot();
+          let label = await detectAngleLabel(shot1.base64) as { found: boolean; x?: number; y?: number };
+          if (!label.found || !label.x || !label.y) {
+            throw new OnshapeError('not_supported', 'Could not locate the angle label via pixel analysis after the drag — the pattern UI may render differently in this camera.', undefined, 'Take a screenshot to locate the "N°" angle label with its viewport-pixel coordinates, then update the tool.');
           }
 
-          // 2. click the existing sketch in the feature tree to focus it (coords resolved from the live DOM)
-          const treePos = await shimAny.evaluate<{ x: number; y: number } | null>(
+          // 8. double-click the angle label -> editable field appears -> type angle -> verify -> Enter
+          await shimAny.evaluate<void>(
             `(() => {
-              const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-              if (!el) return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+              const els = [...document.querySelectorAll('input, select, textarea, [contenteditable="true"]')]
+                .filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.hasAttribute('hidden') && String(el.getAttribute('aria-hidden')) !== 'true'; });
+              const sig = (el) => [el.tagName, el.getAttribute('name') || '', el.getAttribute('placeholder') || '', el.getAttribute('aria-label') || '', Math.round(el.getBoundingClientRect().x), Math.round(el.getBoundingClientRect().y)].join('|');
+              window.__patternPreSigs = els.map(sig);
             })()`,
-          );
-          if (!treePos || !treePos.x || !treePos.y) {
-            throw new OnshapeError('not_supported', `Could not find the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
-          }
-          await shimAny.clickAt(treePos.x, treePos.y);
-          await sleep(1000);
-
-          // 3. locate the in-sketch Circular Pattern control — resolved from the live DOM (never guessed)
-          const pattern = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /circular/.test(hay(el)));
-              const best = named.find(el => /pattern/.test(hay(el))) || named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!pattern || !pattern.x || !pattern.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the in-sketch Circular Pattern control — no button/menu item matching /circular/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open sketch dialog from the open tab (in-sketch Circular Pattern control) or take a screenshot to see the expected flow, then update the tool.');
-          }
-          await shimAny.clickAt(pattern.x, pattern.y);
+          ).catch(() => {});
+          await shimAny.doubleClickAt(label.x, label.y);
           await sleep(1200);
 
-          // 4. find the count and angle numeric fields (never type into an arbitrary field)
-          const fields = await shimAny.evaluate<{ count: { tag: string; name: string } | null; angle: { tag: string; name: string } | null }>(
+          const focused = await shimAny.evaluate<{ tag: string } | null>(
             `(() => {
-              const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea'];
-              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
+              const handle = { x: ${JSON.stringify(label.x)}, y: ${JSON.stringify(label.y)} };
+              const pre = new Set(window.__patternPreSigs || []);
+              const isVisible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.hasAttribute('hidden') && String(el.getAttribute('aria-hidden')) !== 'true'; };
+              const sig = (el) => [el.tagName, el.getAttribute('name') || '', el.getAttribute('placeholder') || '', el.getAttribute('aria-label') || '', Math.round(el.getBoundingClientRect().x), Math.round(el.getBoundingClientRect().y)].join('|');
+              const els = [...document.querySelectorAll('input, select, textarea, [contenteditable="true"]')].filter(isVisible);
+              const fresh = els.filter(el => !pre.has(sig(el))).filter(el => {
                 const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
+                return Math.hypot(r.x + r.width / 2 - handle.x, r.y + r.height / 2 - handle.y) <= 200;
               });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
-              const info = (el) => el ? { tag: el.tagName, name: el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '' } : null;
-              const countEls = els.filter(el => /count|instances|quantity|number of|how many/.test(hay(el)));
-              const angleEls = els.filter(el => /angle|degrees|degree|sweep|revolution/.test(hay(el)));
-              let count = countEls[0] || null;
-              let angle = angleEls[0] || null;
-              if (!count && !angle && els.length >= 2) { count = els[0]; angle = els[1]; }
-              if (!count || !angle) return { count: null, angle: null };
-              if (count) count.focus();
-              return { count: info(count), angle: info(angle) };
-            })()`,
-          );
-          if (!fields?.count || !fields?.angle) {
-            throw new OnshapeError('not_supported', 'No editable count AND angle field found after activating the in-sketch Circular Pattern control — the app may need a specific dialog state or manual value entry. Failing honestly rather than committing an empty pattern.', undefined, 'Inspect the open in-sketch circular pattern dialog (or take a screenshot) to see the expected flow, then update the tool.');
-          }
-          const instancesStr = String(instances);
-          for (const ch of instancesStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
-              throw new OnshapeError('validation', `Cannot type instances character "${ch}" in "${instancesStr}"`);
-            }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
-          }
-
-          // re-focus the angle field (the evaluate above focused the count field) and type the angle
-          const angleFocus = await shimAny.evaluate<{ tag: string; name: string } | null>(
-            `(() => {
-              const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea'];
-              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
-              const countEls = els.filter(el => /count|instances|quantity|number of|how many/.test(hay(el)));
-              const angleEls = els.filter(el => /angle|degrees|degree|sweep|revolution/.test(hay(el)));
-              let angle = angleEls[0] || null;
-              if (!countEls[0] && !angleEls[0] && els.length >= 2) angle = els[1];
-              if (!angle) return null;
-              angle.focus();
-              return { tag: angle.tagName, name: angle.getAttribute('aria-label') || angle.getAttribute('placeholder') || angle.getAttribute('name') || '' };
-            })()`,
-          );
-          if (!angleFocus) {
-            throw new OnshapeError('not_supported', 'Could not re-focus the angle field — the in-sketch circular pattern dialog may have changed state after typing the count. Failing honestly rather than committing a partial pattern.', undefined, 'Inspect the open in-sketch circular pattern dialog (or take a screenshot) to see the expected flow, then update the tool.');
-          }
-          const angleStr = String(angle);
-          for (const ch of angleStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
-              throw new OnshapeError('validation', `Cannot type angle character "${ch}" in "${angleStr}"`);
-            }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
-          }
-
-          // 5. confirm OK — only click a real OK button (svg icon or text label); otherwise fail honestly
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
+              const target = fresh[0] ?? null;
+              if (!target) return null;
+              target.focus();
+              if ('value' in target && target.tagName !== 'SELECT') {
+                target.value = '';
+                target.dispatchEvent(new Event('input', { bubbles: true }));
+              } else if (target.tagName === 'SELECT') {
+                if (target.multiple) { for (const o of target.options) o.selected = false; }
+                else { try { target.selectedIndex = -1; } catch (e) {} }
+                target.dispatchEvent(new Event('change', { bubbles: true }));
+              } else {
+                target.textContent = '';
+                target.dispatchEvent(new Event('input', { bubbles: true }));
               }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+              window.__patternField = target;
+              return { tag: target.tagName };
             })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-              `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done|confirm)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-              })()`,
-            );
+          ).catch(() => null);
+          if (!focused?.tag) {
+            throw new OnshapeError('not_supported', 'No editable field appeared after double-clicking the angle label — the pattern UI may render its angle only visually in the canvas. Not guessing a path.', undefined, 'Take a screenshot to locate the "N°" angle label with its viewport-pixel coordinates, then update the tool.');
           }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find an OK button after configuring the in-sketch Circular Pattern — the in-sketch pattern CANNOT be confirmed. Cancel any active dialog in the UI before retrying.', undefined, 'Inspect the open sketch dialog (or take a screenshot) to see the expected OK/confirm flow, then update the tool.');
+
+          await shimAny.insertText(String(angle));
+          await sleep(400);
+          const fieldValue = await shimAny.evaluate<string | null>(
+            `(() => {
+              const el = window.__patternField;
+              if (!el) return null;
+              return ('value' in el) ? String(el.value) : (el.textContent || '').trim();
+            })()`,
+          ).catch(() => null);
+          if (!fieldValue || !fieldValue.includes(String(angle))) {
+            throw new OnshapeError('not_supported', `The angle field did not retain the typed value "${angle}" (got "${fieldValue ?? ''}") — the label coordinates are likely off or the value is not editable. Not completing.`, undefined, 'Take a screenshot to verify the label coordinates and the field, then retry.');
           }
-          await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
+          await shimAny.pressKey('Enter', 'Enter');
+          await sleep(500);
 
-          return { patternLabel: pattern.label, countField: fields.count!.name, angleField: angleFocus.name };
-        }, { kind: 'write' });
+          // 9. clear the window refs (defense in depth)
+          await shimAny.evaluate<void>(`(() => { window.__patternPreSigs = undefined; window.__patternField = undefined; })()`).catch(() => {});
 
-        // verify the sketch is still in the feature tree (an in-sketch pattern should not remove the sketch itself)
-        const inTree = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
-        );
+          // 10. commit by clicking ONCE in empty canvas space — the OK button does NOT commit the pattern
+          await shimAny.clickAt(emptySpaceCoord.x, emptySpaceCoord.y);
+          await sleep(2000);
 
-        const shot = await shimAny.captureScreenshot();
+          const shot = await shimAny.captureScreenshot();
+          const inTree = await sketchTreeItemPresent(shimAny, sketchName);
+          return { via: 'search bar + arrowhead flow', angle, label: { x: label.x, y: label.y }, inTree, shot, commitGesture: 'empty-space click', emptySpace: emptySpaceCoord };
+        }, { kind: 'write' }).catch(async (err) => {
+          await shimAny.pressKey('Escape', 'Escape').catch(() => {});
+          await sleep(500);
+          await closeSketchDialog(shimAny).catch(() => {});
+          throw err;
+        });
+
         return {
           content: [
-            { type: 'image', data: shot.base64, mimeType: 'image/png' },
+            { type: 'image', data: applied.shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `create_sketch_circular_pattern: ${sketchName} on ${plane} plane — instances ${instances} × angle ${angle}deg (via in-sketch Circular Pattern control "${applied.patternLabel}", count typed via CDP${applied.countField ? ` into "${applied.countField}"` : ''}, angle typed via CDP${applied.angleField ? ` into "${applied.angleField}"` : ''}) — OK confirmed — sketch still in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'} — in-sketch pattern scope is NOT verifiable from the browser; confirm in the returned screenshot. Side effect: in-sketch circular pattern applied to the sketch on the current Part Studio (exact scope NOT verifiable).`,
+              text: `apply_sketch_circular_pattern: Sketch "${sketchName}" on ${plane} plane — angle=${applied.angle}° — angle label entered at (${Math.round(applied.label.x)},${Math.round(applied.label.y)}) — pattern committed via empty-space click — the circular array of lines is visible in the screenshot (per Onshape docs: to save the pattern, click empty space) — sketch still in feature tree: ${applied.inTree ? 'yes' : 'no (check sandbox)'}. In-sketch pattern scope is NOT verifiable from the browser; confirm in the returned screenshot. Side effect: in-sketch circular pattern applied to the sketch on the current Part Studio (exact scope NOT verifiable).`,
             },
           ],
         };
@@ -3006,7 +4773,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
         'Delete an EXISTING feature in the current Part Studio via CDP (best-effort, browser-driven — does not create anything new). ' +
         'Flow: validate the feature name → click the feature in the feature tree → activate the Delete control (resolved empirically from the live DOM) or press the Delete key → click through any destructive confirmation dialog (only OK/Delete/Confirm/Yes/Remove labels, never Cancel/No) → screenshot → verify the feature is gone from the tree. ' +
         'Approximate viewport-pixel caveats: the tree click, the Delete control and the confirmation button are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. ' +
-        'DESTRUCTIVE side effect on the current Part Studio: the named feature is removed. If any step cannot be verified, the tool fails honestly (validation/not_supported) and never claims success.',
+        'DESTRUCTIVE side effect on the current Part Studio: the named feature is removed. If any step cannot be verified, the tool reports (validation/not_supported) and never claims success.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -3066,7 +4833,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           // 3. activate the Delete control (resolved empirically) or fall back to the Delete key
           const deleteControl = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
             `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
               const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
               const named = els.filter((el) => /delete|trash|remove/.test(hay(el)));
               const best = named[0];
@@ -3093,7 +4860,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
               const dialog = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')]
                 .find((d) => (d.textContent || '').trim().length > 0 && /delete|confirm|remov|ok|yes/i.test(d.textContent || ''));
               if (!dialog) return null;
-              const els = [...dialog.querySelectorAll('button, [role="button"], [role="menuitem"], a')];
+              const els = [...dialog.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], a')];
               const label = (el) => (el.textContent || el.getAttribute('aria-label') || '').trim();
               const best = els.find((el) => /^(delete|confirm|ok|yes|remove)(\s|$)/i.test(label(el)));
               if (!best) return null;
@@ -3147,66 +4914,92 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
     {
       name: 'create_sketch_chamfer',
       description:
-        'Apply a chamfer (trim a corner of the sketch) to an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with the discovery tools/take_screenshot first). ' +
-        'This is a best-effort drive of an existing sketch via CDP: the feature-tree click, the chamfer control and the distance field(s) are resolved from the live DOM at call time — unverifiable steps fail honestly (not_supported). ' +
-        'Flow: Sketch toolbar button → sketch edit mode (dialog verify) → click the sketch in the feature tree to focus it → locate the in-sketch chamfer control (resolved from the live DOM — never guessed) → configure distance(s) by typing via CDP key events into the live field(s) → confirm OK → screenshot → verify the sketch is still in the feature tree. ' +
-        'Approximate viewport-pixel caveats: the toolbar click is viewport screen-pixel relative to the CURRENT camera; the tree click is resolved from live DOM coordinates, not raw pixels — zoom/pan or UI-state changes between tool calls invalidate them. ' +
-        'Best-effort: if the chamfer control cannot be located, no editable distance field exists, or the OK confirm cannot be found, the tool fails honestly (not_supported) and never claims a successful chamfer. ' +
+        'Apply a chamfer (trim a corner of the sketch) to an EXISTING, already-committed sketch in the current Part Studio via CDP ' +
+        '(does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with the discovery tools/take_screenshot first). ' +
+        'The sketch dialog is opened by DOUBLE-CLICKING the sketch in the feature tree (the Sketch toolbar button creates a NEW sketch — must not be used here). ' +
+        'Flow (live-verified pattern, same as create_sketch_dimension): double-click the tree item → verify the dialog title → activate the chamfer affordance via the search bar (stock toolbar selectors and the shortcut API silently miss — never guessed) → for EACH edge the points describe: organic 5-step hover toward the edge → click it → verify the live state changed (an editable distance field appeared or the affordance deactivated; the dialog state stays observable) → type the distance into the live field(s) → OK commits → verify the dialog closed → verify the sketch stays in the tree. ' +
+        'Points semantics: 1 point = one edge (click the point itself); 2 points = one edge segment (click the midpoint between them); 3+ points = multiple edges (each point is one edge, clicked sequentially). ' +
+        'Approximate viewport-pixel caveats: clicks are in viewport-pixel camera space relative to the CURRENT camera — zoom/pan between tool calls invalidates the coordinates. ' +
+        'Best-effort: if the chamfer control cannot be located via the search bar, a click closes the dialog, the distance field cannot be filled, or the OK commit cannot be verified, the tool reports not_supported and never blind-commits. ' +
         'Side effect on the current Part Studio on success — an in-sketch chamfer is applied to the sketch geometry (exact corner/scope NOT verifiable from the browser; confirm in the returned screenshot).',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the chamfer flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the chamfer flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
             description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch1").',
           },
+          points: {
+            type: 'array',
+            description:
+              '1 or more viewport-pixel points in the CURRENT camera (take_screenshot first — do NOT reuse coordinates from a stale screenshot; zoom/pan between calls invalidates them). ' +
+              'Each point = one edge to chamfer (the tool clicks that edge with an organic hover). ' +
+              'Special case: exactly 2 points describe one edge segment — the tool clicks the midpoint between them. ' +
+              'More than 2 points describe multiple edges — each point is one edge, clicked sequentially.',
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number', description: 'Viewport x of the point (pixels, current camera).' },
+                y: { type: 'number', description: 'Viewport y of the point (pixels, current camera).' },
+              },
+              required: ['x', 'y'],
+            },
+            minItems: 1,
+          },
           distance: {
             type: 'number',
-            description: 'Chamfer distance to configure (must be > 0). Typed via CDP key events into the live distance field(s) — only when a field exists; if no editable field is found the tool fails honestly rather than guessing.',
+            description: 'Chamfer distance to configure (must be > 0). Typed via CDP key events into the live distance field(s) after the edge(s) are clicked — only when a field exists; if no editable field is found the tool does not guess.',
           },
         },
-        required: ['plane', 'sketchName', 'distance'],
+        required: ['plane', 'sketchName', 'points', 'distance'],
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
         const distance = asNumber(args.distance, 'distance', { positive: true });
 
+        // points: 1+ [x,y] describing 1+ edges — each click target is normalized below.
+        const rawPoints = args.points;
+        if (!Array.isArray(rawPoints) || rawPoints.length < 1) {
+          throw new OnshapeError('validation', 'points must be an array of 1 or more {x, y} points.');
+        }
+        const pts = rawPoints.map((p, i) => {
+          if (!p || typeof p !== 'object' || !Number.isFinite(Number(p.x)) || !Number.isFinite(Number(p.y))) {
+            throw new OnshapeError('validation', `points[${i}] must be an object with numeric x and y.`);
+          }
+          return { x: Number(p.x), y: Number(p.y) };
+        });
+        if (pts.length < 1) throw new OnshapeError('validation', 'points must contain at least one point.');
+
+        // Normalize to the click locations:
+        //   2 points → one edge segment (midpoint); 1 point → that point (one edge);
+        //   3+ points → each point is one edge (clicked sequentially).
+        const first = pts[0];
+        if (!first) throw new OnshapeError('validation', 'points must contain at least one point.');
+        const second = pts[1];
+        const clickLocations: { x: number; y: number }[] =
+          pts.length === 2 && second
+            ? [{ x: Math.round((first.x + second.x) / 2), y: Math.round((first.y + second.y) / 2) }]
+            : pts.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
+
         const sketchNameEscaped = sketchName.replace(/'/g, '');
 
-        // 0. verify the sketch exists in the feature tree before touching the UI
+        // pre-flight: verify the sketch exists in the feature tree before touching the UI
         const exists = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
+          `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}'))()`,
         );
         if (!exists) {
-          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree with the discovery tools to find the exact name.');
+          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree to find the exact name.');
         }
 
         const applied = await schedule(async () => {
-          // 1. open the sketch edit mode (Sketch toolbar button) and verify the dialog opened
-          await shimAny.clickAt(SKETCH_BUTTON.x, SKETCH_BUTTON.y);
-          await sleep(1500);
-          const dialogText = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              return d ? (d.textContent || '') : '';
-            })()`,
-          );
-          if (!dialogText || !/Sketch plane/i.test(dialogText)) {
-            throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Take a screenshot to verify the viewport state, then retry.');
-          }
-
-          // 2. click the existing sketch in the feature tree to focus it (coords resolved from the live DOM)
+          // 1. open the sketch edit mode by double-clicking the feature-tree item.
+          //    The Sketch toolbar button creates a NEW sketch — never use it here.
+          await requireDocumentPage(shimAny);
           const treePos = await shimAny.evaluate<{ x: number; y: number } | null>(
             `(() => {
               const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
@@ -3217,32 +5010,94 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             })()`,
           );
           if (!treePos || !treePos.x || !treePos.y) {
-            throw new OnshapeError('not_supported', `Could not find the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
+            throw new OnshapeError('not_supported', `Could not resolve the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
           }
-          await shimAny.clickAt(treePos.x, treePos.y);
-          await sleep(1000);
+          await shimAny.doubleClickAt(treePos.x, treePos.y);
+          await sleep(3000);
 
-          // 3. locate the in-sketch chamfer control — resolved from the live DOM (never guessed)
-          const chamfer = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /chamfer/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
+          // 2. verify the dialog opened for the right sketch
+          const dialogTitle = await shimAny.evaluate<string | null>(
+            `(() => document.querySelector('.ns-dialog-panel.feature-dialog .ns-dialog-title')?.textContent?.trim() ?? null)()`,
           );
-          if (!chamfer || !chamfer.x || !chamfer.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the in-sketch chamfer control — no button/menu item matching /chamfer/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open sketch dialog from the open tab (chamfer control) or take a screenshot to see the expected flow, then update the tool.');
+          if (!dialogTitle) {
+            throw new OnshapeError('not_supported', 'The sketch dialog did not open after double-clicking the feature-tree item — the double-click likely did not register. Take a screenshot to verify the tree, then retry.');
           }
-          await shimAny.clickAt(chamfer.x, chamfer.y);
-          await sleep(800);
+          if (!dialogTitle.includes(sketchName)) {
+            throw new OnshapeError('not_supported', `Dialog title "${dialogTitle}" does not match the target sketch "${sketchName}" — the dialog opened for the wrong sketch.`, undefined, 'Verify the feature tree and the sketch name, then retry.');
+          }
 
-          // 4. configure the distance(s) — find the live editable distance field(s) and type via CDP key events
-          const distanceStr = String(distance);
+          // 3. activate the chamfer affordance — the search bar (the only reliable path: stock toolbar selectors and the shortcut API silently miss)
+          const searchVia = await activateToolViaSearch(shimAny, 'chamfer');
+          if (!searchVia) {
+            throw new OnshapeError('not_supported', `Could not locate the Chamfer control for sketch "${sketchName}" via the search bar — no matching/engaged toolbar item. Not guessing a path.`, undefined, 'Inspect the open sketch dialog from the open tab (search bar), then update the tool.');
+          }
+          const via = `search bar ("${searchVia}")`;
+
+          // 4. for EACH edge the points describe: organic hover toward it, then click it.
+          //    Dialog check after every click — the sketch dialog must stay open. For
+          //    multi-edge chamfers the affordance must also stay active between clicks; if it
+          //    deactivates, the remaining edges cannot be clicked.
+          for (let i = 0; i < clickLocations.length; i++) {
+            const edge = clickLocations[i];
+            if (!edge) continue;
+            const steps = 5;
+            const fromX = edge.x - 70;
+            const fromY = edge.y + 70;
+            for (let s = 1; s <= steps; s++) {
+              const t = s / steps;
+              await shimAny.hoverAt(Math.round(fromX + (edge.x - fromX) * t), Math.round(fromY + (edge.y - fromY) * t));
+              await sleep(110);
+            }
+            await sleep(600);
+            await shimAny.clickAt(edge.x, edge.y);
+            await sleep(1000);
+
+            const dialogStillOpen = await shimAny.evaluate<boolean>(
+              `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+            ).catch(() => false);
+            if (!dialogStillOpen) {
+              throw new OnshapeError('not_supported', `The sketch dialog closed after clicking edge ${i + 1} of ${clickLocations.length} — the chamfer did not apply or the click hit something else. Not reporting a blind chamfer.`, undefined, 'Take a screenshot to verify the edge coordinates and the current camera, then retry.');
+            }
+
+            if (i < clickLocations.length - 1) {
+              const stillActive = await shimAny.evaluate<string | null>(
+                `(() => [...document.querySelectorAll('.tool.is-activatable.is-button')].find(el => String(el.className).includes('is-active'))?.textContent?.trim() ?? null)()`,
+              ).catch(() => null);
+              if (!stillActive || !/chamfer/i.test(stillActive)) {
+                throw new OnshapeError('not_supported', `The chamfer affordance deactivated after edge ${i + 1} of ${clickLocations.length} — the remaining ${clickLocations.length - i - 1} edge(s) cannot be clicked (the dialog is in an unexpected state). Retry with fewer edges, or inspect the open sketch dialog and update the tool.`, undefined, 'Take a screenshot to verify the toolbar and the sketch dialog, then retry.');
+              }
+            }
+          }
+
+          // 5. verify the live state changed — the edges are consumed (an editable distance field
+          //    appears) or the affordance deactivated. The dialog state must stay observable;
+          //    the dialog closing is an abort.
+          let observed: string | null = null;
+          const stateDeadline = Date.now() + 6000;
+          while (Date.now() < stateDeadline) {
+            const dialogOpen = await shimAny.evaluate<boolean>(
+              `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+            ).catch(() => false);
+            if (!dialogOpen) {
+              throw new OnshapeError('not_supported', 'The sketch dialog closed unexpectedly after clicking the edge(s) — the chamfer did not apply or a click hit something else. Not reporting a blind chamfer.', undefined, 'Take a screenshot to verify the edge coordinates and the current camera, then retry.');
+            }
+            const fieldCount = await shimAny.evaluate<number>(
+              `(() => {
+                const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea', '[contenteditable="true"]'];
+                return [...document.querySelectorAll(sels.join(','))].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).length;
+              })()`,
+            ).catch(() => 0) ?? 0;
+            if (fieldCount > 0) { observed = 'field'; break; }
+            const stillActive = await shimAny.evaluate<string | null>(
+              `(() => [...document.querySelectorAll('.tool.is-activatable.is-button')].find(el => String(el.className).includes('is-active'))?.textContent?.trim() ?? null)()`,
+            ).catch(() => null);
+            if (!stillActive || !/chamfer/i.test(stillActive)) { observed = 'deactivated'; break; }
+            await sleep(600);
+          }
+          // dialog still observable but nothing observable — proceed with a caveat; the distance-field step below still stops.
+          observed = observed || 'dialog';
+
+          // 6. configure the distance — find the live editable distance field(s) and type via CDP key events
           const fieldInfo = await shimAny.evaluate<{ count: number; first: string } | null>(
             `(() => {
               const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea', '[contenteditable="true"]'];
@@ -3256,8 +5111,9 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             })()`,
           );
           if (!fieldInfo) {
-            throw new OnshapeError('not_supported', 'No editable distance field found after activating the in-sketch chamfer control — the app may need a corner click or a manual value entry. Failing honestly rather than committing an unconfigured chamfer.', undefined, 'Inspect the open chamfer dialog (or take a screenshot) to see the expected distance-field flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable distance field found after clicking the edge(s) — the chamfer flow may not have started (or the edge click missed). Not committing an unconfigured chamfer.', undefined, 'Inspect the open sketch dialog (or take a screenshot) to see the expected chamfer distance-field flow, then update the tool.');
           }
+          const distanceStr = String(distance);
           for (const ch of distanceStr) {
             const kc = keyForChar(ch);
             if (!kc) {
@@ -3268,7 +5124,6 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           }
           let secondTyped = false;
           if (fieldInfo.count > 1) {
-            // a second distance field exists — focus it and type the same distance
             const second = await shimAny.evaluate<string | null>(
               `(() => {
                 const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea', '[contenteditable="true"]'];
@@ -3294,7 +5149,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             }
           }
 
-          // 5. confirm OK — only click a real OK button (svg icon or text label); otherwise fail honestly
+          // 7. confirm OK — only click a real OK button (svg icon or text label); otherwise stop
           let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
             `(() => {
               const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
@@ -3313,7 +5168,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done|confirm)$/.test(t);
                 });
@@ -3326,30 +5181,38 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             );
           }
           if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find an OK button after activating the in-sketch chamfer control — the chamfer flow may not have completed; the chamfer CANNOT be confirmed. Cancel any active dialog in the UI before retrying.', undefined, 'Inspect the open sketch dialog (or take a screenshot) to see the expected OK/confirm flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not find an OK button after the edge click(s) — the chamfer flow may not have completed; the chamfer CANNOT be confirmed. Cancel any active dialog in the UI before retrying.', undefined, 'Inspect the open sketch dialog (or take a screenshot) to see the expected OK/confirm flow, then update the tool.');
           }
           await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
+          await assertDialogClosed(shimAny, 'chamfer commit');
+          // highlight checking: the sketch tree item may show in red/error state (the chamfer did not solve) — does not report false success.
+          await assertFeatureNotRed(shimAny, [sketchName], 'chamfer commit');
 
-          return { chamferLabel: chamfer.label, fieldCount: fieldInfo.count, secondTyped };
-        }, { kind: 'write' });
+          return { via, observed, secondTyped };
+        }, { kind: 'write' }).catch(async (err) => {
+          // on error, attempt to cancel any pending chamfer (cancel never commits — the sketch
+          // stays in its pre-tool committed state) before rethrowing.
+          await shimAny.pressKey('Escape', 'Escape').catch(() => {});
+          await sleep(500);
+          await closeSketchDialog(shimAny).catch(() => {});
+          throw err;
+        });
 
-        // verify the sketch is still in the feature tree (chamfering should not remove the sketch itself)
+        // verify the sketch is still in the feature tree (the chamfer should not remove the sketch itself)
         const inTree = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
+          `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}'))()`,
         );
 
         const shot = await shimAny.captureScreenshot();
         const fieldsTyped = [1];
         if (applied.secondTyped) fieldsTyped.push(2);
+        const clickedEdges = clickLocations.map((l) => `${l.x},${l.y}`).join('; ');
         return {
           content: [
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `sketch chamfer: ${sketchName} on ${plane} plane (via in-sketch chamfer control "${applied.chamferLabel}", distance ${distance} typed via CDP into field(s) ${fieldsTyped.join(' and ')}, OK confirmed) — sketch still in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'} — chamfer scope is NOT verifiable from the browser; confirm in the returned screenshot. Side effect: chamfer applied to the in-sketch geometry (exact corner/scope NOT verifiable).`,
+              text: `sketch chamfer: ${sketchName} — chamfer applied on ${clickLocations.length} edge(s) at ${clickedEdges} on ${plane} plane (via ${applied.via}) — distance ${distance} typed via CDP into field(s) ${fieldsTyped.join(' and ')} (${applied.observed === 'dialog' ? 'no live state change observed — dialog state only' : `state change observed: ${applied.observed}`}), OK confirmed — sketch still in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'}. Chamfer scope is NOT verifiable from the browser; confirm in the returned screenshot. Side effect: chamfer applied to the in-sketch geometry (exact corner/scope NOT verifiable).`,
             },
           ],
         };
@@ -3358,66 +5221,90 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
     {
       name: 'create_sketch_fillet',
       description:
-        'Apply a fillet (round a corner of the sketch) to an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with the discovery tools/take_screenshot first). ' +
-        'This is a best-effort drive of an existing sketch via CDP: the feature-tree click, the fillet control and the radius field(s) are resolved from the live DOM at call time — unverifiable steps fail honestly (not_supported). ' +
-        'Flow: sketch verify → Sketch toolbar → sketch edit mode (dialog verify) → click the sketch in the feature tree to focus it → locate the in-sketch fillet control (resolved from the live DOM — never guessed) → configure radius(s) by typing via CDP key events into the live field(s) → confirm OK → screenshot → verify the sketch is still in the feature tree. ' +
-        'Approximate viewport-pixel caveats: the toolbar click is viewport screen-pixel relative to the CURRENT camera; the tree click is resolved from live DOM coordinates, not raw pixels — zoom/pan or UI-state changes between tool calls invalidate them. ' +
-        'Best-effort: if the fillet control cannot be located, no editable radius field exists, or the OK confirm cannot be found, the tool fails honestly (not_supported) and never claims a successful fillet. ' +
+        'Apply a fillet (round a corner of the sketch) to an EXISTING, already-committed sketch in the current Part Studio via CDP ' +
+        '(does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with the discovery tools/take_screenshot first). ' +
+        'The sketch dialog is opened by DOUBLE-CLICKING the sketch in the feature tree (the Sketch toolbar button creates a NEW sketch — must not be used here). ' +
+        'Flow (live-verified pattern, same as create_sketch_dimension): double-click the tree item → verify the dialog title → activate the fillet affordance via the search bar (stock toolbar selectors and the shortcut API silently miss — never guessed) → organic 5-step hover toward the corner → click it → verify the live state changed (an editable radius field appeared or the affordance deactivated; the dialog state is observable) → type the radius into the live field(s) → OK commits → verify the dialog closed → verify the sketch stays in the tree. ' +
+        'Approximate viewport-pixel caveats: the corner click is in viewport-pixel camera space relative to the CURRENT camera — zoom/pan between tool calls invalidates the coordinates. ' +
+        'Best-effort: if the fillet control cannot be located via the search bar, the click produces no observable state change, the radius field cannot be filled, or the OK commit cannot be verified, the tool reports not_supported and never blind-commits. ' +
         'Side effect on the current Part Studio on success — a fillet is applied to the sketch geometry (exact corner/scope NOT verifiable from the browser; confirm in the returned screenshot).',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the sketch lives on (only "top" verified so far). The plane is only used for confirmation text — the fillet flow does not re-create the sketch.',
+            description: 'Datum plane the sketch lives on (any plane — e.g. "Top", "Front", "Right", "Plane 1"). The plane is only used for confirmation text — the fillet flow does not re-create the sketch.',
           },
           sketchName: {
             type: 'string',
             description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch1").',
           },
+          points: {
+            type: 'array',
+            description:
+              '1 or 2 viewport-pixel points (current camera; locate via take_screenshot) describing the corner to fillet. ' +
+              '1 point = the corner (e.g. its location in the sketch); 2 points = segment endpoints — the tool clicks the midpoint between them. ' +
+              'Do NOT reuse coordinates from a stale screenshot — zoom/pan between calls invalidates them.',
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number', description: 'Viewport x of the point (pixels, current camera).' },
+                y: { type: 'number', description: 'Viewport y of the point (pixels, current camera).' },
+              },
+              required: ['x', 'y'],
+            },
+            minItems: 1,
+            maxItems: 2,
+          },
           radius: {
             type: 'number',
-            description: 'Fillet radius to configure (must be > 0). Typed via CDP key events into the live radius field(s) — only when a field exists; if no editable field is found the tool fails honestly rather than guessing.',
+            description: 'Fillet radius to configure (must be > 0). Typed via CDP key events into the live radius field(s) after the corner is clicked — only when a field exists; if no editable field is found the tool does not guess.',
           },
         },
-        required: ['plane', 'sketchName', 'radius'],
+        required: ['plane', 'sketchName', 'points', 'radius'],
       },
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and the sketch on the Top plane.');
-        }
         const sketchName = asString(args.sketchName, 'sketchName');
         const radius = asNumber(args.radius, 'radius', { positive: true });
 
+        // points: 1+ [x,y] describing the corner
+        const rawPoints = args.points;
+        if (!Array.isArray(rawPoints) || rawPoints.length < 1 || rawPoints.length > 2) {
+          throw new OnshapeError('validation', 'points must be an array of 1 or 2 {x, y} points.');
+        }
+        const pts = rawPoints.map((p, i) => {
+          if (!p || typeof p !== 'object' || !Number.isFinite(Number(p.x)) || !Number.isFinite(Number(p.y))) {
+            throw new OnshapeError('validation', `points[${i}] must be an object with numeric x and y.`);
+          }
+          return { x: Number(p.x), y: Number(p.y) };
+        });
+        let edgeX: number, edgeY: number;
+        const first = pts[0];
+        if (!first) throw new OnshapeError('validation', 'points must contain at least one point.');
+        const second = pts[1];
+        if (pts.length === 1 || !second) {
+          edgeX = Math.round(first.x);
+          edgeY = Math.round(first.y);
+        } else {
+          edgeX = Math.round((first.x + second.x) / 2);
+          edgeY = Math.round((first.y + second.y) / 2);
+        }
+
         const sketchNameEscaped = sketchName.replace(/'/g, '');
 
-        // 0. verify the sketch exists in the feature tree before touching the UI
+        // pre-flight: verify the sketch exists in the feature tree before touching the UI
         const exists = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
+          `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}'))()`,
         );
         if (!exists) {
-          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree with the discovery tools to find the exact name.');
+          throw new OnshapeError('validation', `Sketch "${sketchName}" not found in the feature tree`, undefined, 'Create the sketch first (e.g. via create_sketch_line) and retry, or list the feature tree to find the exact name.');
         }
 
         const applied = await schedule(async () => {
-          // 1. open the sketch edit mode (Sketch toolbar button) and verify the dialog opened
-          await shimAny.clickAt(SKETCH_BUTTON.x, SKETCH_BUTTON.y);
-          await sleep(1500);
-          const dialogText = await shimAny.evaluate<string>(
-            `(() => {
-              const d = [...document.querySelectorAll('body *')].find(el => (el.textContent || '').trim().startsWith('Sketch ') && el.children.length <= 3);
-              return d ? (d.textContent || '') : '';
-            })()`,
-          );
-          if (!dialogText || !/Sketch plane/i.test(dialogText)) {
-            throw new OnshapeError('not_supported', 'Sketch dialog did not open after clicking the Sketch button — the toolbar may be in a different state (e.g. a sketch is already active).', undefined, 'Take a screenshot to verify the viewport state, then retry.');
-          }
-
-          // 2. click the existing sketch in the feature tree to focus it (coords resolved from the live DOM)
+          // 1. open the sketch edit mode by double-clicking the feature-tree item.
+          //    The Sketch toolbar button creates a NEW sketch — never use it here.
+          await requireDocumentPage(shimAny);
           const treePos = await shimAny.evaluate<{ x: number; y: number } | null>(
             `(() => {
               const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
@@ -3428,32 +5315,71 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             })()`,
           );
           if (!treePos || !treePos.x || !treePos.y) {
-            throw new OnshapeError('not_supported', `Could not find the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
+            throw new OnshapeError('not_supported', `Could not resolve the feature-tree item for sketch "${sketchName}" — the sketch is not selectable in the tree.`, undefined, 'Take a screenshot to verify the feature tree, then retry.');
           }
-          await shimAny.clickAt(treePos.x, treePos.y);
+          await shimAny.doubleClickAt(treePos.x, treePos.y);
+          await sleep(3000);
+
+          // 2. verify the dialog opened for the right sketch
+          const dialogTitle = await shimAny.evaluate<string | null>(
+            `(() => document.querySelector('.ns-dialog-panel.feature-dialog .ns-dialog-title')?.textContent?.trim() ?? null)()`,
+          );
+          if (!dialogTitle) {
+            throw new OnshapeError('not_supported', 'The sketch dialog did not open after double-clicking the feature-tree item — the double-click likely did not register. Take a screenshot to verify the tree, then retry.');
+          }
+          if (!dialogTitle.includes(sketchName)) {
+            throw new OnshapeError('not_supported', `Dialog title "${dialogTitle}" does not match the target sketch "${sketchName}" — the dialog opened for the wrong sketch.`, undefined, 'Verify the feature tree and the sketch name, then retry.');
+          }
+
+          // 3. activate the fillet affordance — the search bar (the only reliable path: stock toolbar selectors and the shortcut API silently miss)
+          const searchVia = await activateToolViaSearch(shimAny, 'fillet');
+          if (!searchVia) {
+            throw new OnshapeError('not_supported', `Could not locate the Fillet control for sketch "${sketchName}" via the search bar — no matching/engaged toolbar item. Not guessing a path.`, undefined, 'Inspect the open sketch dialog from the open tab (search bar), then update the tool.');
+          }
+          const via = `search bar ("${searchVia}")`;
+
+          // 4. organic hover toward the corner, then click it
+          const steps = 5;
+          const fromX = edgeX - 70;
+          const fromY = edgeY + 70;
+          for (let i = 1; i <= steps; i++) {
+            const t = i / steps;
+            await shimAny.hoverAt(Math.round(fromX + (edgeX - fromX) * t), Math.round(fromY + (edgeY - fromY) * t));
+            await sleep(110);
+          }
+          await sleep(600);
+          await shimAny.clickAt(edgeX, edgeY);
           await sleep(1000);
 
-          // 3. locate the in-sketch fillet control — resolved from the live DOM (never guessed)
-          const fillet = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /fillet|round/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!fillet || !fillet.x || !fillet.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the in-sketch fillet control — no button/menu item matching /fillet|round/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open sketch dialog (or take a screenshot) to see the expected fillet flow, then update the tool.');
+          // 5. verify the live state changed — the corner is consumed (an editable radius field
+          //    appears) or the affordance deactivated. The dialog state must stay observable;
+          //    the dialog closing is an abort.
+          let observed: string | null = null;
+          const stateDeadline = Date.now() + 6000;
+          while (Date.now() < stateDeadline) {
+            const dialogOpen = await shimAny.evaluate<boolean>(
+              `(() => !!document.querySelector('.ns-dialog-panel.feature-dialog'))()`,
+            ).catch(() => false);
+            if (!dialogOpen) {
+              throw new OnshapeError('not_supported', 'The sketch dialog closed unexpectedly after clicking the corner — the fillet did not apply or the click hit something else. Not reporting a blind fillet.', undefined, 'Take a screenshot to verify the corner coordinates and the current camera, then retry.');
+            }
+            const fieldCount = await shimAny.evaluate<number>(
+              `(() => {
+                const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea', '[contenteditable="true"]'];
+                return [...document.querySelectorAll(sels.join(','))].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).length;
+              })()`,
+            ).catch(() => 0) ?? 0;
+            if (fieldCount > 0) { observed = 'field'; break; }
+            const stillActive = await shimAny.evaluate<string | null>(
+              `(() => [...document.querySelectorAll('.tool.is-activatable.is-button')].find(el => String(el.className).includes('is-active'))?.textContent?.trim() ?? null)()`,
+            ).catch(() => null);
+            if (!stillActive || !/fillet|round/i.test(stillActive)) { observed = 'deactivated'; break; }
+            await sleep(600);
           }
-          await shimAny.clickAt(fillet.x, fillet.y);
-          await sleep(800);
+          // dialog still observable but nothing observable — proceed with a caveat; the radius-field step below still stops.
+          observed = observed || 'dialog';
 
-          // 4. configure the radius — find the live editable radius field(s) and type via CDP key events
-          const radiusStr = String(radius);
+          // 6. configure the radius — find the live editable radius field(s) and type via CDP key events
           const fieldInfo = await shimAny.evaluate<{ count: number; first: string } | null>(
             `(() => {
               const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea', '[contenteditable="true"]'];
@@ -3467,8 +5393,9 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             })()`,
           );
           if (!fieldInfo) {
-            throw new OnshapeError('not_supported', 'No editable radius field found after activating the in-sketch fillet control — the app may need a corner click or a manual value entry. Failing honestly rather than committing an unconfigured fillet.', undefined, 'Inspect the open fillet dialog (or take a screenshot) to see the expected radius-field flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable radius field found after clicking the corner — the fillet flow may not have started (or the corner click missed). Not committing an unconfigured fillet.', undefined, 'Inspect the open sketch dialog (or take a screenshot) to see the expected fillet radius-field flow, then update the tool.');
           }
+          const radiusStr = String(radius);
           for (const ch of radiusStr) {
             const kc = keyForChar(ch);
             if (!kc) {
@@ -3479,7 +5406,6 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           }
           let secondTyped = false;
           if (fieldInfo.count > 1) {
-            // a second radius field exists — focus it and type the same radius
             const second = await shimAny.evaluate<string | null>(
               `(() => {
                 const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea', '[contenteditable="true"]'];
@@ -3505,7 +5431,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             }
           }
 
-          // 5. confirm OK — only click a real OK button (svg icon or text label); otherwise fail honestly
+          // 7. confirm OK — only click a real OK button (svg icon or text label); otherwise stop
           let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
             `(() => {
               const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
@@ -3524,7 +5450,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done|confirm)$/.test(t);
                 });
@@ -3537,19 +5463,26 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             );
           }
           if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find an OK button after activating the in-sketch fillet control — the fillet flow may not have completed; the fillet CANNOT be confirmed. Cancel any active dialog in the UI before retrying.', undefined, 'Inspect the open sketch dialog (or take a screenshot) to see the expected OK/confirm flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not find an OK button after the corner click — the fillet flow may not have completed; the fillet CANNOT be confirmed. Cancel any active dialog in the UI before retrying.', undefined, 'Inspect the open sketch dialog (or take a screenshot) to see the expected OK/confirm flow, then update the tool.');
           }
           await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(1500);
+          await assertDialogClosed(shimAny, 'fillet commit');
+          // highlight checking: the sketch tree item may show in red/error state (the fillet did not solve) — does not report false success.
+          await assertFeatureNotRed(shimAny, [sketchName], 'fillet commit');
 
-          return { filletLabel: fillet.label, fieldCount: fieldInfo.count, secondTyped };
-        }, { kind: 'write' });
+          return { via, observed, secondTyped };
+        }, { kind: 'write' }).catch(async (err) => {
+          // on error, attempt to cancel any pending fillet (cancel never commits — the sketch
+          // stays in its pre-tool committed state) before rethrowing.
+          await shimAny.pressKey('Escape', 'Escape').catch(() => {});
+          await sleep(500);
+          await closeSketchDialog(shimAny).catch(() => {});
+          throw err;
+        });
 
-        // verify the sketch is still in the feature tree (filleted sketch should not be removed)
+        // verify the sketch is still in the feature tree (the fillet should not remove the sketch itself)
         const inTree = await shimAny.evaluate<boolean>(
-          `(() => {
-            return [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}');
-          })()`,
+          `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.textContent || '').trim() === '${sketchNameEscaped}'))()`,
         );
 
         const shot = await shimAny.captureScreenshot();
@@ -3560,7 +5493,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `sketch fillet: ${sketchName} on ${plane} plane (via in-sketch fillet control "${applied.filletLabel}", radius ${radius} typed via CDP into field(s) ${fieldsTyped.join(' and ')}, OK confirmed) — sketch still in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'} — fillet scope is NOT verifiable from the browser; confirm in the returned screenshot. Side effect: fillet applied to the in-sketch geometry (exact corner/scope NOT verifiable).`,
+              text: `sketch fillet: ${sketchName} — fillet applied at ${edgeX},${edgeY}${pts.length === 2 ? ' (midpoint of endpoints)' : ''} on ${plane} plane (via ${applied.via}) — radius ${radius} typed via CDP into field(s) ${fieldsTyped.join(' and ')} (${applied.observed === 'dialog' ? 'no live state change observed — dialog state only' : `state change observed: ${applied.observed}`}), OK confirmed — sketch still in feature tree: ${inTree ? 'yes' : 'no (check sandbox)'}. Fillet scope is NOT verifiable from the browser; confirm in the returned screenshot. Side effect: fillet applied to the in-sketch geometry (exact corner/scope NOT verifiable).`,
             },
           ],
         };

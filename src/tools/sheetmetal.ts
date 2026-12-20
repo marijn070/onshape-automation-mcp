@@ -10,14 +10,86 @@ const PLANE_CLICK_POINTS: Record<string, { x: number; y: number }> = {
   top: { x: 760, y: 480 },
 };
 
-/** Map a printable char (digit/./-/+,,) to its CDP code and key for typing the thickness value. */
-function keyForChar(ch: string): { code: string; key: string } | null {
-  if (ch >= '0' && ch <= '9') return { code: 'Digit' + ch, key: ch };
-  if (ch === '.') return { code: 'Period', key: '.' };
-  if (ch === ',') return { code: 'Comma', key: ',' };
-  if (ch === '-') return { code: 'Minus', key: '-' };
-  if (ch === '+') return { code: 'Equal', key: '+' };
-  return null;
+/** Find the editable input field whose nearest .os-param label matches `labelRegex` (the label-sibling
+ *  pattern used by the dialogs). Focuses the field. Never guesses — returns null when no label match is found. */
+async function findLabeledField(shimAny: typeof shim, labelRegex: string): Promise<{ tag: string; name: string; x: number; y: number } | null> {
+  const result = await shimAny.evaluate<{ tag: string; name: string; x: number; y: number } | null>(
+    `(() => {
+      const re = new RegExp(${JSON.stringify(labelRegex)}, 'i');
+      const labels = [...document.querySelectorAll('label, .os-param-label, [class*="param-label"]')];
+      const label = labels.find(l => re.test((l.textContent || '').trim().replace(/\\s+/g, ' ')));
+      if (!label) return null;
+      const item = label.closest('.os-param-form-item, [class*="param-form"], .os-param-wrapper, .os-row, [class*="param-container"]') || label.parentElement;
+      const field = item ? item.querySelector('input.os-param-number, input[type="number"], input[type="text"], input:not([type])') : null;
+      if (!field) return null;
+      const r = field.getBoundingClientRect();
+      if (r.width < 10 || r.height < 5) return null;
+      field.focus();
+      return { tag: field.tagName, name: (label.textContent || '').trim().slice(0, 60), x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    })()`,
+  );
+  return result ?? null;
+}
+/** Programmatically clear the field that findLabeledField just focused (same label-sibling match) and verify it is empty. */
+async function clearLabeledField(shimAny: typeof shim, labelRegex: string): Promise<boolean> {
+  return (await shimAny.evaluate<boolean>(
+    `(() => {
+      const re = new RegExp(${JSON.stringify(labelRegex)}, 'i');
+      const labels = [...document.querySelectorAll('label, .os-param-label, [class*="param-label"]')];
+      const label = labels.find(l => re.test((l.textContent || '').trim().replace(/\\s+/g, ' ')));
+      if (!label) return false;
+      const item = label.closest('.os-param-form-item, [class*="param-form"], .os-param-wrapper, .os-row, [class*="param-container"]') || label.parentElement;
+      const field = item ? item.querySelector('input.os-param-number, input[type="number"], input[type="text"], input:not([type])') : null;
+      if (!field) return false;
+      field.focus();
+      field.value = '';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`,
+  )) ?? false;
+}
+/** Read the current text value of the labeled field (post-typing verification). */
+async function readLabeledFieldValue(shimAny: typeof shim, labelRegex: string): Promise<string> {
+  return (await shimAny.evaluate<string>(
+    `(() => {
+      const re = new RegExp(${JSON.stringify(labelRegex)}, 'i');
+      const labels = [...document.querySelectorAll('label, .os-param-label, [class*="param-label"]')];
+      const label = labels.find(l => re.test((l.textContent || '').trim().replace(/\\s+/g, ' ')));
+      if (!label) return '';
+      const item = label.closest('.os-param-form-item, [class*="param-form"], .os-param-wrapper, .os-row, [class*="param-container"]') || label.parentElement;
+      const field = item ? item.querySelector('input.os-param-number, input[type="number"], input[type="text"], input:not([type])') : null;
+      return field ? String(field.value || '').trim() : '';
+    })()`,
+  )) ?? '';
+}
+
+/** Check that newly created features are not in red/error state in the tree. A feature that did not build still appears in the tree but shows in red — stop instead of falsely claiming success. */
+async function assertFeatureNotRed(shimAny: typeof shim, newNames: string[], flowName: string): Promise<void> {
+  if (newNames.length === 0) return;
+  const namesJson = JSON.stringify(newNames);
+  // Retry a few times — Onshape can show a brief red/error state during the commit
+  // before the feature settles green. Don't throw on a stale error check.
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const state = await shimAny.evaluate<Array<{ name: string; isError: boolean }>>(
+      `(() => {
+        const names = ${namesJson};
+        const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
+        const out = [];
+        for (const el of all) {
+          const name = (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim();
+          if (!names.includes(name)) continue;
+          out.push({ name, isError: /ns-list-item-error/.test(String(el.className || '')) });
+        }
+        return out;
+      })()`,
+    );
+    const redFeatures = (state || []).filter((s) => s && s.isError);
+    if (redFeatures.length === 0) return;
+    if (attempt < 5) await sleep(1500);
+  }
+  // All retry attempts saw the feature in red — stop
+  throw new OnshapeError('not_supported', `${flowName} — ${newNames.join(', ')} committed to the tree but show in red/error state — the feature did not build (e.g. the geometry cannot be unfolded into sheet metal). Not reporting a partial success. Inspect the red feature in the tree.`, undefined, 'Open the feature tree, inspect the red feature, and fix the geometry/selection before retrying.');
 }
 
 export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn): ToolSpec[] {
@@ -26,10 +98,10 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
       name: 'create_sheet_metal_base_feature',
       description:
         'Sheet-metal-ify an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with get_features/take_screenshot first). ' +
-        'Flow: click the sketch in the feature tree → click the Sheet Metal Base Feature control (resolved empirically from the live DOM — never guessed) → enter the thickness (numeric field, typed via CDP key events) → select the optional method ("new"/"add"/"subtract") when requested → commit OK → verify the feature tree shows a new feature → screenshot. ' +
-        'Sheet-metal features are distinct from plain extrudes (thickness/direction/method) — do NOT use this flow if you just need an extrusion; use create_extrude. ' +
+        'Flow: click the sketch in the feature tree → click the Sheet Metal Base Feature control (resolved empirically from the live DOM — never guessed) → enter the thickness (numeric field, typed via CDP) → commit OK → verify the feature tree shows a new feature → screenshot. ' +
+        'Sheet-metal features are distinct from plain extrudes (thickness/direction) — do NOT use this flow if you just need an extrusion; use create_extrude. ' +
         'Approximate viewport-pixel caveats: the tree click, the Sheet Metal Base Feature control and the thickness field are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the sheet-metal flow does not re-create the sketch. ' +
-        'Best-effort: if any step cannot be verified (no Sheet Metal Base Feature control, no thickness field, no OK button, no new feature in the tree) the tool fails honestly (not_supported) and does NOT commit. ' +
+        'Best-effort: if any step cannot be verified (no Sheet Metal Base Feature control, no thickness field, no OK button, no new feature in the tree) the tool reports not_supported and does NOT commit. ' +
         'Side effect on the current Part Studio on success.',
       inputSchema: {
         type: 'object',
@@ -47,11 +119,6 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             type: 'number',
             description: 'Sheet-metal thickness to enter (must be > 0; e.g. 2).',
           },
-          method: {
-            type: 'string',
-            enum: ['new', 'add', 'subtract'],
-            description: 'Optional sheet-metal method: "new" (new base feature), "add" (add material), "subtract" (cut material). Applied to the live DOM only when a matching control is found; if the requested method cannot be verified in the dialog, the tool fails honestly (not_supported).',
-          },
         },
         required: ['plane', 'sketchName', 'thickness'],
       },
@@ -62,11 +129,6 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
         }
         const sketchName = asString(args.sketchName, 'sketchName');
         const thickness = asNumber(args.thickness, 'thickness', { positive: true });
-        if (args.method !== undefined && !['new', 'add', 'subtract'].includes(args.method)) {
-          throw new OnshapeError('validation', `Unsupported method "${args.method}"`, undefined, 'Use one of: "new", "add", "subtract" (or omit method).');
-        }
-        const method = args.method as 'new' | 'add' | 'subtract' | undefined;
-
         const sketchNameEscaped = sketchName.replace(/'/g, '');
 
         // 0. verify the sketch exists in the feature tree before touching the UI
@@ -120,7 +182,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           // 3. resolve + click the Sheet Metal Base Feature control (never guessed)
           const base = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
             `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
               const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
               const named = els.filter(el => /sheet.?metal/.test(hay(el)));
               const best = (named.find(el => /base.?feature/.test(hay(el))) ?? named[0]);
@@ -131,45 +193,42 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             })()`,
           );
           if (!base || !base.x || !base.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Sheet Metal Base Feature control — no button/menu item matching /sheet.?metal/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open tab (Sheet Metal Base Feature toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not locate the Sheet Metal Base Feature control — no button/menu item matching /sheet.?metal/i found in the live DOM. Not guessing.', undefined, 'Inspect the open tab (Sheet Metal Base Feature toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
           }
           await shimAny.clickAt(base.x, base.y);
           await sleep(1200);
 
-          // 4. find the thickness numeric field and focus it (never type into an arbitrary field)
-          const field = await shimAny.evaluate<{ tag: string; name: string } | null>(
-            `(() => {
-              const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea'];
-              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
-              const labeled = els.filter(el => /thickness|depth|width|distance|sheet.?metal|base.?feature/.test(hay(el)));
-              let best = labeled[0];
-              if (!best) best = els.find(el => el.tagName === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'number') || null;
-              if (!best) return null;
-              best.focus();
-              return { tag: best.tagName, name: best.getAttribute('aria-label') || best.getAttribute('placeholder') || best.getAttribute('name') || '' };
-            })()`,
-          );
+          // 4. find the thickness numeric field by its "Thickness" label (never type into an arbitrary field),
+          // clear it, type the value and verify it landed before committing.
+          // retry — the dialog renders asynchronously; a fixed sleep is flaky
+          let field: { tag: string; name: string; x: number; y: number } | null = null;
+          for (let attempt = 0; attempt < 24; attempt++) {
+            field = await findLabeledField(shimAny, 'thickness');
+            if (field) break;
+            await sleep(500);
+          }
           if (!field) {
-            throw new OnshapeError('not_supported', 'No editable thickness field found after activating the Sheet Metal Base Feature control — the app may need a specific dialog state or manual value entry. Failing honestly rather than committing an empty thickness.', undefined, 'Inspect the open sheet-metal dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable thickness field found after activating the Sheet Metal Base Feature control — the app may need a specific dialog state or manual value entry. Not committing an empty thickness.', undefined, 'Inspect the open sheet-metal dialog (or take a screenshot) to see the expected flow, then update the tool.');
+          }
+          const cleared = await clearLabeledField(shimAny, 'thickness');
+          if (!cleared) {
+            throw new OnshapeError('not_supported', 'Could not clear the thickness field before typing — not typing into the wrong field.', undefined, 'Inspect the open sheet-metal dialog (or take a screenshot) to see the expected field flow, then update the tool.');
           }
           const thicknessStr = String(thickness);
-          for (const ch of thicknessStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
-              throw new OnshapeError('validation', `Cannot type thickness character "${ch}" in "${thicknessStr}"`);
-            }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
+          if (!/^[0-9]*\.?[0-9]+$/.test(thicknessStr)) {
+            throw new OnshapeError('validation', `Cannot type non-numeric value "${thicknessStr}" in the thickness field.`, undefined);
+          }
+          await shimAny.insertText(thicknessStr);
+          await sleep(250);
+          const typedValue = await readLabeledFieldValue(shimAny, 'thickness');
+          if (!typedValue.includes(thicknessStr)) {
+            throw new OnshapeError('not_supported', `Thickness field reads "${typedValue}" after typing "${thicknessStr}" — the typed value did not take effect. Not committing a wrong thickness. Close the dialog (red X) and retry if the UI layout changed.`, undefined, 'Inspect the open sheet-metal dialog (or take a screenshot) to see the expected field behavior, then update the tool.');
           }
 
           // 5. detect the direction control (recorded as best-effort — direction is not an input parameter, so we never change it)
           const direction = await shimAny.evaluate<{ label: string } | null>(
             `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
               const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
               const cand = els.filter(el => /direction|flip|material/.test(hay(el)))[0];
               if (!cand) return null;
@@ -178,35 +237,6 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
               return { label: (cand.textContent || cand.getAttribute('aria-label') || '').trim().slice(0, 60) };
             })()`,
           );
-
-          // 6. apply the requested method (only when provided) — fail honestly when the control is missing
-          let methodLabel: string | null = null;
-          if (method) {
-            const methodResult = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-              `(() => {
-                const needle = ${JSON.stringify(method.toLowerCase())};
-                const els = [...document.querySelectorAll('button, [role="button"], [role="radio"], [role="menuitemradio"], [role="option"], [aria-label]')];
-                const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase().trim();
-                const cands = els.filter(el => {
-                  const h = hay(el);
-                  if (!h) return false;
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return t === needle || h === needle || new RegExp('^' + needle + '\\\\b', 'i').test(h);
-                });
-                const best = cands[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-              })()`,
-            );
-            if (!methodResult || !methodResult.x || !methodResult.y) {
-              throw new OnshapeError('not_supported', `Could not locate the "${method}" method control in the live DOM — refusing to guess. The sheet-metal method cannot be verified as "${method}".`, undefined, 'Inspect the open sheet-metal dialog (or take a screenshot) to see the expected method selector, then update the tool.');
-            }
-            await shimAny.clickAt(methodResult.x, methodResult.y);
-            await sleep(400);
-            methodLabel = methodResult.label;
-          }
 
           // 7. commit OK
           let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
@@ -227,7 +257,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done)$/.test(t);
                 });
@@ -270,7 +300,8 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           if (newFeatures.length === 0) {
             throw new OnshapeError('not_supported', `Sheet-metal base feature committed but the feature tree shows no new feature (before: ${before.length}, after: ${after.length}) — the sheet-metal feature may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the sheet-metal dialog needs a different commit control, update the tool.');
           }
-          return { newFeatures, baseLabel: base.label, fieldName: field.name, directionLabel: direction?.label ?? null, methodLabel };
+          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Sheet metal base feature');
+          return { newFeatures, baseLabel: base.label, fieldName: field.name, directionLabel: direction?.label ?? null };
         }, { kind: 'write' });
 
         const shot = await shimAny.captureScreenshot();
@@ -279,7 +310,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `sheet metal base feature: ${sketchName} — thickness ${thickness} on ${plane} plane (via Sheet Metal Base Feature control "${applied.baseLabel}", thickness typed via CDP${applied.fieldName ? ` into "${applied.fieldName}"` : ''}${method ? `, method "${method}"${applied.methodLabel ? ` via "${applied.methodLabel}"` : ''}` : ''}) — direction${applied.directionLabel ? `: control "${applied.directionLabel}" present (unchanged, direction not an input parameter)` : ': no direction control found (unchanged)'} — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (screenshot provided).`,
+              text: `sheet metal base feature: ${sketchName} — thickness ${thickness} on ${plane} plane (via Sheet Metal Base Feature control "${applied.baseLabel}", thickness typed via CDP${applied.fieldName ? ` into "${applied.fieldName}"` : ''}) — direction${applied.directionLabel ? `: control "${applied.directionLabel}" present (unchanged, direction not an input parameter)` : ': no direction control found (unchanged)'} — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (screenshot provided).`,
             },
           ],
         };
@@ -290,8 +321,8 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
       description:
         'Add a FLANGE to an EXISTING sheet metal feature/sketch in the current Part Studio via CDP (does not create a new feature and does not draw anything — a sheet metal feature or sketch must already exist; verify it with get_features/take_screenshot first). ' +
         'Flow: validate (plane, length, angle, optional direction, optional sketchName target) → verify the target exists in the feature tree → click the target in the feature tree → click the Sheet Metal Flange control (resolved empirically from the live DOM — never guessed) → find the length/angle fields (typed via CDP key events) and the direction control → set the requested direction when provided → commit OK → verify a new feature in the tree → screenshot. ' +
-        'Honest required inputs: "plane" (only "top" verified), "length" (> 0) and "angle" (finite, degrees) are REQUIRED; "sketchName" is optional in the schema but effectively required — when omitted, the currently selected feature in the tree is targeted and the tool fails honestly if no target is selectable; "direction" ("normal"|"inward"|"outward") is optional and best-effort — when provided but cannot be verified in the dialog, the tool fails honestly (not_supported). ' +
-        'Sheet-metal flanges are edge/face-driven (length+angle+direction) — field semantics are app-specific and are NOT guaranteed; fail honestly at every unverifiable step. ' +
+        'Required inputs: "plane" (only "top" verified), "length" (> 0) and "angle" (finite, degrees) are REQUIRED; "sketchName" is optional in the schema but effectively required — when omitted, the currently selected feature in the tree is targeted and the tool errors if no target is selectable; "direction" ("normal"|"inward"|"outward") is optional and best-effort — when provided but cannot be verified in the dialog, the tool reports not_supported. ' +
+        'Sheet-metal flanges are edge/face-driven (length+angle+direction) — field semantics are app-specific and are NOT guaranteed; stop at every unverifiable step. ' +
         'Do NOT use this flow when you need a plain extrude; use create_extrude. ' +
         'Side effect on the current Part Studio on success.',
       inputSchema: {
@@ -304,7 +335,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           },
           sketchName: {
             type: 'string',
-            description: 'Name of the existing sheet metal feature/sketch in the feature tree to flange (e.g. "Sketch1" or a sheet-metal base feature name). Optional in the schema but effectively required — when omitted, the currently selected feature in the tree is targeted and the tool fails honestly if no target is selectable.',
+            description: 'Name of the existing sheet metal feature/sketch in the feature tree to flange (e.g. "Sketch1" or a sheet-metal base feature name). Optional in the schema but effectively required — when omitted, the currently selected feature in the tree is targeted and the tool errors if no target is selectable.',
           },
           length: {
             type: 'number',
@@ -317,7 +348,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           direction: {
             type: 'string',
             enum: ['normal', 'inward', 'outward'],
-            description: 'Optional flange direction. Applied to the live DOM only when a matching control is found in the dialog; if the requested direction cannot be verified, the tool fails honestly (not_supported).',
+            description: 'Optional flange direction. Applied to the live DOM only when a matching control is found in the dialog; if the requested direction cannot be verified, the tool errors (not_supported).',
           },
         },
         required: ['plane', 'length', 'angle'],
@@ -401,7 +432,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           // 3. resolve + click the Sheet Metal Flange control (never guessed)
           const flange = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
             `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
               const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
               const named = els.filter(el => /flange/.test(hay(el)));
               const best = (named.find(el => /sheet.?metal/.test(hay(el))) ?? named[0]);
@@ -412,7 +443,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             })()`,
           );
           if (!flange || !flange.x || !flange.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Sheet Metal Flange control — no button/menu item matching /flange/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open tab (Sheet Metal Flange toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not locate the Sheet Metal Flange control — no button/menu item matching /flange/i found in the live DOM. Not guessing.', undefined, 'Inspect the open tab (Sheet Metal Flange toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
           }
           await shimAny.clickAt(flange.x, flange.y);
           await sleep(1200);
@@ -433,14 +464,14 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             })()`,
           );
           if (!lengthField) {
-            throw new OnshapeError('not_supported', 'No editable length field found after activating the Sheet Metal Flange control — the app may need a specific dialog state or manual value entry. Failing honestly rather than committing an empty length.', undefined, 'Inspect the open flange dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable length field found after activating the Sheet Metal Flange control — the app may need a specific dialog state or manual value entry. Not committing an empty length.', undefined, 'Inspect the open flange dialog (or take a screenshot) to see the expected flow, then update the tool.');
           }
-          for (const ch of String(length)) {
-            const kc = keyForChar(ch);
-            if (!kc) throw new OnshapeError('validation', `Cannot type length character "${ch}" in "${length}"`);
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
+          const lengthStr = String(length);
+          if (!/^[0-9]*\.?[0-9]+$/.test(lengthStr)) {
+            throw new OnshapeError('validation', `Cannot type non-numeric value "${lengthStr}" in the length field.`, undefined);
           }
+          await shimAny.insertText(lengthStr);
+          await sleep(250);
 
           // 5. focus + type the angle field
           const angleField = await shimAny.evaluate<{ name: string } | null>(
@@ -458,22 +489,22 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             })()`,
           );
           if (!angleField) {
-            throw new OnshapeError('not_supported', 'No editable angle field found after typing the length — refusing to guess.', undefined, 'Inspect the open flange dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable angle field found after typing the length — not guessing.', undefined, 'Inspect the open flange dialog (or take a screenshot) to see the expected flow, then update the tool.');
           }
-          for (const ch of String(angle)) {
-            const kc = keyForChar(ch);
-            if (!kc) throw new OnshapeError('validation', `Cannot type angle character "${ch}" in "${angle}"`);
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
+          const angleStr = String(angle);
+          if (!/^[0-9]*\.?[0-9]+$/.test(angleStr)) {
+            throw new OnshapeError('validation', `Cannot type non-numeric value "${angleStr}" in the angle field.`, undefined);
           }
+          await shimAny.insertText(angleStr);
+          await sleep(250);
 
-          // 6. direction control — only when provided; fail honestly when missing
+          // 6. direction control — only when provided; stop when missing
           let directionLabel: string | null = null;
           if (direction) {
             const directionResult = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
               `(() => {
                 const needle = ${JSON.stringify(direction.toLowerCase())};
-                const els = [...document.querySelectorAll('button, [role="button"], [role="radio"], [role="menuitemradio"], [role="option"], [aria-label]')];
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="radio"], [role="menuitemradio"], [role="option"], [aria-label]')];
                 const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase().trim();
                 const cands = els.filter(el => {
                   const h = hay(el);
@@ -489,7 +520,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
               })()`,
             );
             if (!directionResult || !directionResult.x || !directionResult.y) {
-              throw new OnshapeError('not_supported', `Could not locate the "${direction}" direction control in the live DOM — refusing to guess. The flange direction cannot be verified as "${direction}".`, undefined, 'Inspect the open flange dialog (or take a screenshot) to see the expected direction selector, then update the tool.');
+              throw new OnshapeError('not_supported', `Could not locate the "${direction}" direction control in the live DOM — not guessing. The flange direction cannot be verified as "${direction}".`, undefined, 'Inspect the open flange dialog (or take a screenshot) to see the expected direction selector, then update the tool.');
             }
             await shimAny.clickAt(directionResult.x, directionResult.y);
             await sleep(400);
@@ -515,7 +546,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done)$/.test(t);
                 });
@@ -558,6 +589,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           if (newFeatures.length === 0) {
             throw new OnshapeError('not_supported', `Flange committed but the feature tree shows no new feature (before: ${before.length}, after: ${after.length}) — the flange may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the flange dialog needs a different commit control, update the tool.');
           }
+          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Sheet metal flange');
           return { newFeatures, flangeLabel: flange.label, lengthName: lengthField.name, angleName: angleField.name, directionLabel };
         }, { kind: 'write' });
 
@@ -578,7 +610,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
       description:
         'Add a FACE FLANGE to an EXISTING sheet metal feature in the current Part Studio via CDP (does not create a new feature and does not draw anything — an existing sheet metal feature must already exist and be selectable; verify it with get_features/take_screenshot first). ' +
         'Flow: validate (plane="top", optional faceLabel, length>0, angle finite, optional direction) → best-effort face/feature resolution → click the face-flange control (resolved empirically from the live DOM — never guessed) → type length/angle via CDP key events → apply the requested direction via CDP mouse click → commit OK → verify a new feature in the tree → screenshot. ' +
-        'Best-effort and honest: driving an existing sheet metal feature via CDP is best-effort — face/faceLabel resolution in the browser UI is unreliable and field semantics are app-specific (NOT guaranteed). When a faceLabel is provided but cannot be resolved to a selectable face, or any later step cannot be verified in the live DOM, the tool fails honestly (not_supported) and does NOT commit. ' +
+        'Best-effort: driving an existing sheet metal feature via CDP is best-effort — face/faceLabel resolution in the browser UI is unreliable and field semantics are app-specific (NOT guaranteed). When a faceLabel is provided but cannot be resolved to a selectable face, or any later step cannot be verified in the live DOM, the tool reports not_supported and does NOT commit. ' +
         'Side effect on the current Part Studio on success.',
       inputSchema: {
         type: 'object',
@@ -590,7 +622,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           },
           faceLabel: {
             type: 'string',
-            description: 'Optional face to flange (a face label/name as it appears in the live UI). When omitted, the currently selected feature in the feature tree is targeted and the tool fails honestly if no target is selectable.',
+            description: 'Optional face to flange (a face label/name as it appears in the live UI). When omitted, the currently selected feature in the feature tree is targeted and the tool errors if no target is selectable.',
           },
           length: {
             type: 'number',
@@ -603,7 +635,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           direction: {
             type: 'string',
             enum: ['normal', 'inward', 'outward'],
-            description: 'Optional face-flange direction. Applied to the live DOM only when a matching control is found in the dialog; if the requested direction cannot be verified, the tool fails honestly (not_supported).',
+            description: 'Optional face-flange direction. Applied to the live DOM only when a matching control is found in the dialog; if the requested direction cannot be verified, the tool errors (not_supported).',
           },
         },
         required: ['plane', 'length', 'angle'],
@@ -648,7 +680,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
         );
         if (!target || !target.name || !target.x || !target.y) {
           if (faceLabel) {
-            throw new OnshapeError('not_supported', `Could not resolve face "${faceLabel}" in the live DOM — the face-selection UI flow is unreliable in the browser. Refusing to guess.`, undefined, 'Take a screenshot to confirm the face label as it appears in the UI, or omit faceLabel and select the target sheet metal feature in the feature tree first.');
+            throw new OnshapeError('not_supported', `Could not resolve face "${faceLabel}" in the live DOM — the face-selection UI flow is unreliable in the browser. Not guessing.`, undefined, 'Take a screenshot to confirm the face label as it appears in the UI, or omit faceLabel and select the target sheet metal feature in the feature tree first.');
           }
           throw new OnshapeError('validation', 'No faceLabel provided and no feature is selected in the feature tree — pass "faceLabel" or select the target sheet metal feature first', undefined, 'Select the sheet metal feature to flange in the feature tree, or pass its face as "faceLabel", then retry.');
         }
@@ -684,7 +716,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           // 3. resolve + click the Sheet Metal Face Flange control (never guessed)
           const faceFlange = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
             `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
               const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
               const named = els.filter(el => /face.?flange/.test(hay(el)));
               if (!named.length) return null;
@@ -695,7 +727,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             })()`,
           );
           if (!faceFlange || !faceFlange.x || !faceFlange.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Sheet Metal Face Flange control — no button/menu item matching /face.?flange/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open tab (Sheet Metal Face Flange toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not locate the Sheet Metal Face Flange control — no button/menu item matching /face.?flange/i found in the live DOM. Not guessing.', undefined, 'Inspect the open tab (Sheet Metal Face Flange toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
           }
           await shimAny.clickAt(faceFlange.x, faceFlange.y);
           await sleep(1200);
@@ -716,14 +748,14 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             })()`,
           );
           if (!lengthField) {
-            throw new OnshapeError('not_supported', 'No editable length field found after activating the Sheet Metal Face Flange control — the app may need a specific dialog state or manual value entry. Failing honestly rather than committing an empty length.', undefined, 'Inspect the open face-flange dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable length field found after activating the Sheet Metal Face Flange control — the app may need a specific dialog state or manual value entry. Not committing an empty length.', undefined, 'Inspect the open face-flange dialog (or take a screenshot) to see the expected flow, then update the tool.');
           }
-          for (const ch of String(length)) {
-            const kc = keyForChar(ch);
-            if (!kc) throw new OnshapeError('validation', `Cannot type length character "${ch}" in "${length}"`);
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
+          const lengthStr = String(length);
+          if (!/^[0-9]*\.?[0-9]+$/.test(lengthStr)) {
+            throw new OnshapeError('validation', `Cannot type non-numeric value "${lengthStr}" in the length field.`, undefined);
           }
+          await shimAny.insertText(lengthStr);
+          await sleep(250);
 
           // 5. focus + type the angle field
           const angleField = await shimAny.evaluate<{ name: string } | null>(
@@ -741,22 +773,22 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             })()`,
           );
           if (!angleField) {
-            throw new OnshapeError('not_supported', 'No editable angle field found after typing the length — refusing to guess.', undefined, 'Inspect the open face-flange dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable angle field found after typing the length — not guessing.', undefined, 'Inspect the open face-flange dialog (or take a screenshot) to see the expected flow, then update the tool.');
           }
-          for (const ch of String(angle)) {
-            const kc = keyForChar(ch);
-            if (!kc) throw new OnshapeError('validation', `Cannot type angle character "${ch}" in "${angle}"`);
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
+          const angleStr = String(angle);
+          if (!/^[0-9]*\.?[0-9]+$/.test(angleStr)) {
+            throw new OnshapeError('validation', `Cannot type non-numeric value "${angleStr}" in the angle field.`, undefined);
           }
+          await shimAny.insertText(angleStr);
+          await sleep(250);
 
-          // 6. direction control — only when provided; fail honestly when missing
+          // 6. direction control — only when provided; stop when missing
           let directionLabel: string | null = null;
           if (direction) {
             const directionResult = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
               `(() => {
                 const needle = ${JSON.stringify(direction.toLowerCase())};
-                const els = [...document.querySelectorAll('button, [role="button"], [role="radio"], [role="menuitemradio"], [role="option"], [aria-label]')];
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="radio"], [role="menuitemradio"], [role="option"], [aria-label]')];
                 const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase().trim();
                 const cands = els.filter(el => {
                   const h = hay(el);
@@ -772,7 +804,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
               })()`,
             );
             if (!directionResult || !directionResult.x || !directionResult.y) {
-              throw new OnshapeError('not_supported', `Could not locate the "${direction}" direction control in the live DOM — refusing to guess. The face-flange direction cannot be verified as "${direction}".`, undefined, 'Inspect the open face-flange dialog (or take a screenshot) to see the expected direction selector, then update the tool.');
+              throw new OnshapeError('not_supported', `Could not locate the "${direction}" direction control in the live DOM — not guessing. The face-flange direction cannot be verified as "${direction}".`, undefined, 'Inspect the open face-flange dialog (or take a screenshot) to see the expected direction selector, then update the tool.');
             }
             await shimAny.clickAt(directionResult.x, directionResult.y);
             await sleep(400);
@@ -798,7 +830,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done)$/.test(t);
                 });
@@ -841,6 +873,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           if (newFeatures.length === 0) {
             throw new OnshapeError('not_supported', `Face flange committed but the feature tree shows no new feature (before: ${before.length}, after: ${after.length}) — the face flange may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the face-flange dialog needs a different commit control, update the tool.');
           }
+          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Sheet metal face flange');
           return { newFeatures, faceFlangeLabel: faceFlange.label, lengthName: lengthField.name, angleName: angleField.name, directionLabel };
         }, { kind: 'write' });
 
@@ -862,7 +895,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
       description:
         'Fold an EXISTING sheet metal feature/sketch in the current Part Studio via CDP (does not create a new feature and does not draw anything — a sheet metal feature or sketch must already exist; verify it with get_features/take_screenshot first). ' +
         'Flow: validate (plane="top", optional sketchName target, angle finite, optional direction) → verify the target exists in the feature tree → click the target in the feature tree → click the Sheet Metal Fold control (resolved empirically from the live DOM — never guessed) → type the angle via CDP key events → apply the requested direction when provided → commit OK → verify a new feature in the tree → screenshot. ' +
-        'Honest required inputs: "plane" (only "top" verified) and "angle" (finite, degrees) are REQUIRED; "sketchName" is optional in the schema but effectively required — when omitted, the currently selected feature in the tree is targeted and the tool fails honestly if no target is selectable; "direction" ("normal"|"inward"|"outward") is optional and best-effort — when provided but cannot be verified in the dialog, the tool fails honestly (not_supported). ' +
+        'Required inputs: "plane" (only "top" verified) and "angle" (finite, degrees) are REQUIRED; "sketchName" is optional in the schema but effectively required — when omitted, the currently selected feature in the tree is targeted and the tool errors if no target is selectable; "direction" ("normal"|"inward"|"outward") is optional and best-effort — when provided but cannot be verified in the dialog, the tool reports not_supported. ' +
         'Best-effort: driving an existing sheet metal feature via CDP is best-effort — field semantics are app-specific and are NOT guaranteed. Only the angle is typed — no length/depth parameter is exposed; if the fold dialog presents a separate length field, it is left at the app default and noted in the confirmation text. ' +
         'Side effect on the current Part Studio on success.',
       inputSchema: {
@@ -875,7 +908,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           },
           sketchName: {
             type: 'string',
-            description: 'Name of the existing sheet metal feature/sketch in the feature tree to fold (e.g. "Sketch1" or a sheet-metal base feature name). Optional in the schema but effectively required — when omitted, the currently selected feature in the tree is targeted and the tool fails honestly if no target is selectable.',
+            description: 'Name of the existing sheet metal feature/sketch in the feature tree to fold (e.g. "Sketch1" or a sheet-metal base feature name). Optional in the schema but effectively required — when omitted, the currently selected feature in the tree is targeted and the tool errors if no target is selectable.',
           },
           angle: {
             type: 'number',
@@ -884,7 +917,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           direction: {
             type: 'string',
             enum: ['normal', 'inward', 'outward'],
-            description: 'Optional fold direction. Applied to the live DOM only when a matching control is found in the dialog; if the requested direction cannot be verified, the tool fails honestly (not_supported).',
+            description: 'Optional fold direction. Applied to the live DOM only when a matching control is found in the dialog; if the requested direction cannot be verified, the tool errors (not_supported).',
           },
         },
         required: ['plane', 'angle'],
@@ -967,7 +1000,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           // 3. resolve + click the Sheet Metal Fold control (never guessed)
           const fold = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
             `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
               const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
               const named = els.filter(el => /fold/.test(hay(el)));
               const best = (named.find(el => /sheet.?metal/.test(hay(el))) ?? named[0]);
@@ -978,7 +1011,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             })()`,
           );
           if (!fold || !fold.x || !fold.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Sheet Metal Fold control — no button/menu item matching /fold/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open tab (Sheet Metal Fold toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not locate the Sheet Metal Fold control — no button/menu item matching /fold/i found in the live DOM. Not guessing.', undefined, 'Inspect the open tab (Sheet Metal Fold toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
           }
           await shimAny.clickAt(fold.x, fold.y);
           await sleep(1200);
@@ -999,14 +1032,14 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             })()`,
           );
           if (!angleField) {
-            throw new OnshapeError('not_supported', 'No editable angle field found after activating the Sheet Metal Fold control — the app may need a specific dialog state or manual value entry. Failing honestly rather than committing an unverified angle.', undefined, 'Inspect the open fold dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable angle field found after activating the Sheet Metal Fold control — the app may need a specific dialog state or manual value entry. Not committing an unverified angle.', undefined, 'Inspect the open fold dialog (or take a screenshot) to see the expected flow, then update the tool.');
           }
-          for (const ch of String(angle)) {
-            const kc = keyForChar(ch);
-            if (!kc) throw new OnshapeError('validation', `Cannot type angle character "${ch}" in "${angle}"`);
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
+          const angleStr = String(angle);
+          if (!/^[0-9]*\.?[0-9]+$/.test(angleStr)) {
+            throw new OnshapeError('validation', `Cannot type non-numeric value "${angleStr}" in the angle field.`, undefined);
           }
+          await shimAny.insertText(angleStr);
+          await sleep(250);
 
           // 5. best-effort: record whether a separate length field is present (no length parameter is exposed — it is left at the app default)
           const lengthField = await shimAny.evaluate<{ name: string } | null>(
@@ -1022,13 +1055,13 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             })()`,
           );
 
-          // 6. direction control — only when provided; fail honestly when missing
+          // 6. direction control — only when provided; stop when missing
           let directionLabel: string | null = null;
           if (direction) {
             const directionResult = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
               `(() => {
                 const needle = ${JSON.stringify(direction.toLowerCase())};
-                const els = [...document.querySelectorAll('button, [role="button"], [role="radio"], [role="menuitemradio"], [role="option"], [aria-label]')];
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="radio"], [role="menuitemradio"], [role="option"], [aria-label]')];
                 const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase().trim();
                 const cands = els.filter(el => {
                   const h = hay(el);
@@ -1044,7 +1077,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
               })()`,
             );
             if (!directionResult || !directionResult.x || !directionResult.y) {
-              throw new OnshapeError('not_supported', `Could not locate the "${direction}" direction control in the live DOM — refusing to guess. The fold direction cannot be verified as "${direction}".`, undefined, 'Inspect the open fold dialog (or take a screenshot) to see the expected direction selector, then update the tool.');
+              throw new OnshapeError('not_supported', `Could not locate the "${direction}" direction control in the live DOM — not guessing. The fold direction cannot be verified as "${direction}".`, undefined, 'Inspect the open fold dialog (or take a screenshot) to see the expected direction selector, then update the tool.');
             }
             await shimAny.clickAt(directionResult.x, directionResult.y);
             await sleep(400);
@@ -1070,7 +1103,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done)$/.test(t);
                 });
@@ -1113,6 +1146,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           if (newFeatures.length === 0) {
             throw new OnshapeError('not_supported', `Fold committed but the feature tree shows no new feature (before: ${before.length}, after: ${after.length}) — the fold may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the fold dialog needs a different commit control, update the tool.');
           }
+          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Sheet metal fold');
           return { newFeatures, foldLabel: fold.label, angleName: angleField.name, lengthFieldName: lengthField?.name ?? null, directionLabel };
         }, { kind: 'write' });
 
@@ -1134,7 +1168,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
         'Change the thickness of an EXISTING sheet metal feature in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sheet metal feature must already exist; verify it with get_features/take_screenshot first). ' +
         'Flow: validate (plane="top", sketchName targeting an existing sheet metal feature, thickness>0) → verify the target exists in the feature tree → click the sheet metal feature in the tree → resolve the Thickness Change control (resolved empirically from the live DOM — never guessed) → find the thickness field → type the thickness via CDP key events → commit OK → verify a new feature in the tree → screenshot. ' +
         'Drives an existing sheet metal feature via CDP — best-effort; field semantics are app-specific and are NOT guaranteed. The plane is only used for confirmation text and validation — the thickness-change flow does not re-create the sketch. ' +
-        'Side-effect caveats: on success this modifies the current Part Studio (the sheet metal feature is re-parameterized). If any step cannot be verified (no Thickness Change control, no thickness field, no OK button, no new feature in the tree) the tool fails honestly (not_supported) and does NOT commit.',
+        'Side-effect caveats: on success this modifies the current Part Studio (the sheet metal feature is re-parameterized). If any step cannot be verified (no Thickness Change control, no thickness field, no OK button, no new feature in the tree) the tool reports not_supported and does NOT commit.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1215,7 +1249,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           // 3. resolve + click the Thickness Change control (never guessed)
           const control = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
             `(() => {
-              const els = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
+              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
               const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
               const named = els.filter(el => /thickness/.test(hay(el)));
               const best = (named.find(el => /change/.test(hay(el))) ?? named[0]);
@@ -1226,39 +1260,35 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             })()`,
           );
           if (!control || !control.x || !control.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Thickness Change control — no button/menu item matching /thickness/i found in the live DOM. Refusing to guess.', undefined, 'Inspect the open tab (Thickness Change toolbar button, feature panel or context menu) or take a screenshot to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'Could not locate the Thickness Change control — no button/menu item matching /thickness/i found in the live DOM. Not guessing.', undefined, 'Inspect the open tab (Thickness Change toolbar button, feature panel or context menu) or take a screenshot to see the expected flow, then update the tool.');
           }
           await shimAny.clickAt(control.x, control.y);
           await sleep(1200);
 
-          // 4. find the thickness field and focus it (never type into an arbitrary field)
-          const field = await shimAny.evaluate<{ tag: string; name: string } | null>(
-            `(() => {
-              const sels = ['input[type="number"]', 'input[type="text"]', 'input:not([type])', 'textarea'];
-              const els = [...document.querySelectorAll(sels.join(','))].filter(el => {
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              });
-              const hay = (el) => [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('aria-labelledby')].filter(Boolean).join(' ').toLowerCase();
-              const labeled = els.filter(el => /thickness/.test(hay(el)));
-              let best = labeled[0];
-              if (!best) best = els.find(el => el.tagName === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'number') || null;
-              if (!best) return null;
-              best.focus();
-              return { tag: best.tagName, name: best.getAttribute('aria-label') || best.getAttribute('placeholder') || best.getAttribute('name') || '' };
-            })()`,
-          );
+          // 4. find the thickness field by its "Thickness" label (never type into an arbitrary field),
+          // clear it, type the value and verify it landed before committing.
+          let field: { tag: string; name: string; x: number; y: number } | null = null;
+          for (let attempt = 0; attempt < 24; attempt++) {
+            field = await findLabeledField(shimAny, 'thickness');
+            if (field) break;
+            await sleep(500);
+          }
           if (!field) {
-            throw new OnshapeError('not_supported', 'No editable thickness field found after activating the Thickness Change control — the app may need a specific dialog state or manual value entry. Failing honestly rather than committing an unverified thickness.', undefined, 'Inspect the open thickness-change dialog (or take a screenshot) to see the expected flow, then update the tool.');
+            throw new OnshapeError('not_supported', 'No editable thickness field found after activating the Thickness Change control — the app may need a specific dialog state or manual value entry. Not committing an unverified thickness.', undefined, 'Inspect the open thickness-change dialog (or take a screenshot) to see the expected flow, then update the tool.');
+          }
+          const cleared = await clearLabeledField(shimAny, 'thickness');
+          if (!cleared) {
+            throw new OnshapeError('not_supported', 'Could not clear the thickness field before typing — not typing into the wrong field.', undefined, 'Inspect the open thickness-change dialog (or take a screenshot) to see the expected field flow, then update the tool.');
           }
           const thicknessStr = String(thickness);
-          for (const ch of thicknessStr) {
-            const kc = keyForChar(ch);
-            if (!kc) {
-              throw new OnshapeError('validation', `Cannot type thickness character "${ch}" in "${thicknessStr}"`);
-            }
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
+          if (!/^[0-9]*\.?[0-9]+$/.test(thicknessStr)) {
+            throw new OnshapeError('validation', `Cannot type non-numeric value "${thicknessStr}" in the thickness field.`, undefined);
+          }
+          await shimAny.insertText(thicknessStr);
+          await sleep(250);
+          const typedValue = await readLabeledFieldValue(shimAny, 'thickness');
+          if (!typedValue.includes(thicknessStr)) {
+            throw new OnshapeError('not_supported', `Thickness field reads "${typedValue}" after typing "${thicknessStr}" — the typed value did not take effect. Not committing a wrong thickness. Close the dialog (red X) and retry if the UI layout changed.`, undefined, 'Inspect the open thickness-change dialog (or take a screenshot) to see the expected field behavior, then update the tool.');
           }
 
           // 5. commit OK
@@ -1280,7 +1310,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           if (!okPos || !okPos.x || !okPos.y) {
             okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
               `(() => {
-                const els = [...document.querySelectorAll('button, [role="button"]')].filter(el => {
+                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   return /^(ok|apply|done)$/.test(t);
                 });
@@ -1323,6 +1353,7 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
           if (newFeatures.length === 0) {
             throw new OnshapeError('not_supported', `Thickness change committed but the feature tree shows no new feature (before: ${before.length}, after: ${after.length}) — the sheet metal feature may not have applied (the app may also update the existing feature in place, which this tool cannot distinguish). Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the thickness change needs a different commit control, update the tool.');
           }
+          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Sheet metal thickness change');
           return { newFeatures, controlLabel: control.label, fieldName: field.name };
         }, { kind: 'write' });
 
@@ -1336,56 +1367,6 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             },
           ],
         };
-      },
-    },
-    {
-      name: 'create_sheet_metal_reform',
-      description:
-        'Rebuild an EXISTING sheet metal feature with new settings — NOT available in browser mode: the sheet-metal Reform flow is not reliably drivable via CDP (the Reform control/dialog is unverified and could silently re-apply settings to the wrong feature). ' +
-        'The tool validates inputs (plane, sketchName, optional thickness, optional direction) and then throws not_supported with explicit guidance — it NEVER commits anything and never claims success. No UI is touched; the current Part Studio is unmodified. ' +
-        'Do NOT use this flow as a substitute for create_sheet_metal_thickness_change (which re-types the thickness via CDP) or create_sheet_metal_base_feature — this tool refuses honestly. ' +
-        'Side effect: none (refuses before any UI interaction).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          plane: {
-            type: 'string',
-            enum: ['top'],
-            description: 'Datum plane the target sheet metal feature lives on (only "top" verified). Used for confirmation text and validation — the reform flow does not re-create the feature.',
-          },
-          sketchName: {
-            type: 'string',
-            description: 'Name of the existing sheet metal feature to rebuild in the feature tree (e.g. "Sketch1" or a sheet-metal base feature name). Required for input validation only — the tool never acts on it.',
-          },
-          thickness: {
-            type: 'number',
-            description: 'Optional new thickness (must be > 0; e.g. 2). Validated but never applied — the reform flow is not drivable in browser mode.',
-          },
-          direction: {
-            type: 'string',
-            enum: ['normal', 'inward', 'outward'],
-            description: 'Optional direction. Validated but never applied — the reform flow is not drivable in browser mode.',
-          },
-        },
-        required: ['plane', 'sketchName'],
-      },
-      handler: async (args) => {
-        const plane = asString(args.plane ?? 'top', 'plane');
-        if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and a sheet metal feature on the Top plane.');
-        }
-        const sketchName = asString(args.sketchName, 'sketchName');
-        const thickness = args.thickness !== undefined ? asNumber(args.thickness, 'thickness', { positive: true }) : undefined;
-        if (args.direction !== undefined && !['normal', 'inward', 'outward'].includes(args.direction)) {
-          throw new OnshapeError('validation', `Unsupported direction "${args.direction}"`, undefined, 'Use one of: "normal", "inward", "outward" (or omit direction).');
-        }
-        const direction = args.direction as 'normal' | 'inward' | 'outward' | undefined;
-        throw new OnshapeError(
-          'not_supported',
-          `create_sheet_metal_reform is not available in browser mode — the sheet metal Reform flow (rebuilding "${sketchName}" with new settings${thickness !== undefined ? `, thickness ${thickness}` : ''}${direction ? `, direction "${direction}"` : ''}) is not reliably drivable via CDP: the Reform control/dialog is unverified and could silently re-apply settings to the wrong feature. Nothing was changed.`,
-          undefined,
-          'Use the onshape-ts API server for the reform flow, or perform the Reform manually in the Onshape UI. The tool will always refuse — do not retry expecting success.',
-        );
       },
     },
   ];

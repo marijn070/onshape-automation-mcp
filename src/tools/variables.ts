@@ -194,7 +194,7 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
             return { focused: false, value: '' };
           })()`);
           if (!focusRes || !focusRes.focused) {
-            throw new OnshapeError('not_supported', `Clicked the value input for "${name}" but it could not be focused — the studio layout may have changed. Failing honestly rather than typing blindly.`, undefined, 'Take a screenshot to verify the studio, then retry.');
+            throw new OnshapeError('not_supported', `Clicked the value input for "${name}" but it could not be focused — the studio layout may have changed. Not typing blindly.`, undefined, 'Take a screenshot to verify the studio, then retry.');
           }
 
           // 4. type the new value via real CDP key events
@@ -218,16 +218,16 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
             return { found: false, value: '' };
           })()`);
           if (!readBack || !readBack.found) {
-            throw new OnshapeError('not_supported', `Variable "${name}" could not be read back after typing — the studio row disappeared. Failing honestly rather than claiming success.`, undefined, 'Take a screenshot to verify the studio state.');
+            throw new OnshapeError('not_supported', `Variable "${name}" could not be read back after typing — the studio row disappeared. Not claiming success.`, undefined, 'Take a screenshot to verify the studio state.');
           }
           const actual = readBack.value;
           if (Number(actual) !== value) {
-            throw new OnshapeError('not_supported', `Typed "${valueStr}" into "${name}" but the field now shows "${actual}" — the value was NOT set. Failing honestly rather than claiming success.`, undefined, 'Inspect the studio (or take a screenshot) and retry; do not assume the value was written.');
+            throw new OnshapeError('not_supported', `Typed "${valueStr}" into "${name}" but the field now shows "${actual}" — the value was NOT set. Not claiming success.`, undefined, 'Inspect the studio (or take a screenshot) and retry; do not assume the value was written.');
           }
 
           // 6. save: resolve any explicit save/OK/apply control from the live DOM — never guess
           const saveProbe = await shimAny.evaluate<Array<{ label: string; x: number; y: number }>>(`(() => {
-            const btns = [...document.querySelectorAll('button, [role="button"], input[type="submit"]')];
+            const btns = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], input[type="submit"]')];
             const hits = [];
             for (const b of btns) {
               const label = (b.textContent || b.value || b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
@@ -300,7 +300,7 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
         const outcome = await schedule(async () => {
           // 1. resolve the Variable Studio toolbar control from the live DOM — never guess
           const btn = await shimAny.evaluate<{ label: string; x: number; y: number } | null>(`(() => {
-            const btns = [...document.querySelectorAll('button, [role="button"], a, [role="tab"]')];
+            const btns = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], a, [role="tab"]')];
             const hits = [];
             for (const b of btns) {
               const label = (b.textContent || b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
@@ -314,7 +314,7 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
             return hits[0] ?? null;
           })()`);
           if (!btn) {
-            throw new OnshapeError('not_supported', 'Could not find a Variable Studio control in the live DOM — the toolbar may be in a different state or the naming may differ. Failing honestly rather than guessing coordinates.', undefined, 'Take a screenshot to verify the toolbar state, then retry.');
+            throw new OnshapeError('not_supported', 'Could not find a Variable Studio control in the live DOM — the toolbar may be in a different state or the naming may differ. Not guessing coordinates.', undefined, 'Take a screenshot to verify the toolbar state, then retry.');
           }
           await shimAny.clickAt(btn.x, btn.y);
           await sleep(1500);
@@ -347,7 +347,7 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
             return { focused: document.activeElement === input };
           })()`);
           if (!focusRes || !focusRes.focused) {
-            throw new OnshapeError('not_supported', 'The Variable Studio name field could not be focused — the dialog layout may have changed. Failing honestly rather than typing blindly.', undefined, 'Take a screenshot to verify the dialog state, then retry.');
+            throw new OnshapeError('not_supported', 'The Variable Studio name field could not be focused — the dialog layout may have changed. Not typing blindly.', undefined, 'Take a screenshot to verify the dialog state, then retry.');
           }
 
           // 4. type the studio name via real CDP key events
@@ -359,7 +359,7 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
             return { value: input ? (input.value || '').trim() : '' };
           })()`);
           if (!readBack || readBack.value !== name) {
-            throw new OnshapeError('not_supported', `Typed "${name}" into the name field but the field shows "${readBack?.value ?? '(missing)'}" — the name was NOT accepted. Failing honestly rather than claiming success.`, undefined, 'Inspect the dialog (take a screenshot) and retry.');
+            throw new OnshapeError('not_supported', `Typed "${name}" into the name field but the field shows "${readBack?.value ?? '(missing)'}" — the name was NOT accepted. Not claiming success.`, undefined, 'Inspect the dialog (take a screenshot) and retry.');
           }
 
           // 6. optional description field — resolve from live DOM; skip (and report) when absent
@@ -397,7 +397,7 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
 
           // 7. resolve the Create/OK button from the live DOM
           const okBtn = await shimAny.evaluate<{ label: string; x: number; y: number } | null>(`(() => {
-            const btns = [...document.querySelectorAll('button, [role="button"], input[type="submit"], a')];
+            const btns = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], input[type="submit"], a')];
             const hits = [];
             for (const b of btns) {
               const label = (b.textContent || b.value || b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();

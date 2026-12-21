@@ -3122,8 +3122,8 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           endProfiles: {
             type: 'array',
             items: { type: 'string' },
-            minItems: 2,
-            description: 'Ordered profiles used after the start-profile (required, at least 2). Resolved from the live feature tree in order — never guessed.',
+            minItems: 1,
+            description: 'Ordered profiles used after the start-profile (required, at least 1 — a 2-profile loft is valid). Each profile must be clicked exactly once: tree-row clicks TOGGLE a profile, so a repeated label removes it. Resolved from the live feature tree in order — never guessed.',
           },
           guideCurves: {
             type: 'array',
@@ -3136,14 +3136,14 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
       handler: async (args) => {
         const startProfile = asString(args.profiles, 'profiles');
         if (!Array.isArray(args.endProfiles)) {
-          throw new OnshapeError('validation', 'endProfiles must be an array of strings', undefined, 'Pass the ordered subsequent profiles as an array of at least 2 labels.');
+          throw new OnshapeError('validation', 'endProfiles must be an array of strings', undefined, 'Pass the ordered subsequent profiles as an array of at least 1 label.');
         }
         const endProfiles: string[] = [];
         for (let i = 0; i < args.endProfiles.length; i++) {
           endProfiles.push(asString(args.endProfiles[i], `endProfiles[${i}]`));
         }
-        if (endProfiles.length < 2) {
-          throw new OnshapeError('validation', `endProfiles must contain at least 2 profiles, got ${endProfiles.length}`, undefined, 'Pass the ordered profiles after the start-profile (at least 2).');
+        if (endProfiles.length < 1) {
+          throw new OnshapeError('validation', `endProfiles must contain at least 1 profile, got ${endProfiles.length}`, undefined, 'Pass the ordered profiles after the start-profile (at least 1).');
         }
         const guideCurves: string[] = [];
         if (args.guideCurves !== undefined) {
@@ -3732,11 +3732,12 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
     {
       name: 'create_enclose',
       description:
-        'Create an ENCLOSE feature in the current Part Studio via CDP — encloses a closed loop of selected faces into a solid. ' +
-        'Flow: validate (faces >= 2 viewport points, operation) → activate Enclose via the "Search tools" palette → wait for the Entities field → set the operation tab (New/Add/Remove/Intersect) → activate Entities → SELECT EACH FACE in the 3D viewport with selectFaceAt (hover-confirm → click → verified highlight change), verifying the Entities list gains exactly one entry per face AND that the new entry is a face ("Face of …" — a whole-Part or datum-plane pick grows the list too but cannot enclose a region, so it is rejected and the dialog is cancelled) (a selectFaceAt post-click pixel check can be flaky while the entry still lands — the Entities count is the authority) → optionally set Keep tools → commit OK → poll for the dialog to close → verify a new feature in the tree → verify it is not in red/error state. ' +
-        'The selected faces must form a CLOSED loop to build: on a single extruded solid in the default view only two faces are visible, and two faces do not enclose a volume — the feature commits RED and this tool reports not_supported instead of claiming success. Use faces that bound a closed region (e.g. all faces of a hollow/shell part). ' +
+        'Create an ENCLOSE feature in the current Part Studio via CDP — encloses a closed loop of selected boundaries into a solid. ' +
+        'Per Onshape help, the selected entities (surfaces, solids, PLANES, faces) must intersect each other or connect at a boundary to form a solid volume (every edge bounds 2 faces). Planes ARE valid boundaries: selecting a shelled (open) part\'s faces PLUS a datum plane that closes the opening is the canonical way to enclose a cavity. ' +
+        'Flow: validate (at least 2 selections across faces/datumPlanes/features/partLabel, operation) → activate Enclose via the "Search tools" palette → wait for the Entities field → set the operation tab (New/Add/Remove/Intersect) → activate Entities → SELECT EACH FACE in the 3D viewport with selectFaceAt, verifying the Entities list gains exactly one face entry per face; then SELECT EACH DATUM PLANE by clicking its feature-tree row (Top/Front/Right — the reliable route) and each whole part by clicking its Parts-section tree row, verifying the Entities list gains one entry per pick (a selectFaceAt post-click pixel check can be flaky while the entry still lands — the Entities count is the authority) → optionally set Keep tools → commit OK → poll for the dialog to close → verify a new feature in the tree → verify it is not in red/error state. ' +
+        'The selected boundaries must form a CLOSED loop to build: on a single extruded solid in the default view only two faces are visible, and two faces do not enclose a volume — the feature commits RED and this tool reports not_supported instead of claiming success. Use the shelled part\'s boundary faces plus the closing datum plane, or the whole shelled part plus the closing datum plane. ' +
         'Coordinates are viewport-pixel, camera-dependent — take a FRESH take_screenshot before passing faces. ' +
-        'Best-effort: if the dialog cannot be opened, a face cannot be verified, the Entities list does not grow, or the OK commit cannot be found, the tool reports not_supported and does NOT commit.',
+        'Best-effort: if the dialog cannot be opened, a face/plane/part cannot be verified, the Entities list does not grow, or the OK commit cannot be found, the tool reports not_supported and does NOT commit.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -3750,8 +3751,21 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
               },
               required: ['x', 'y'],
             },
-            minItems: 2,
-            description: 'Viewport-pixel centers of the faces that enclose the region (at least 2, in selection order). Each is selected with verified hover+click; the Entities list must grow by one per face. The faces must form a closed loop to build green.',
+            description: 'Viewport-pixel centers of faces that enclose the region (in selection order, picked before datumPlanes/partLabel). Each is selected with verified hover+click; the Entities list must grow by one per face. The faces must form a closed loop to build green.',
+          },
+          datumPlanes: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Datum plane names to add as closing boundaries, picked by feature-tree row (e.g. ["Top"]). Planes are valid Enclose boundaries. Picked after faces.',
+          },
+          features: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Feature names (e.g. ["Loft 1", "Loft 2"]) to add as boundary entities, picked by feature-tree row — same pattern as datumPlanes. Picked after datumPlanes. Verified live 2026-12-21: Loft feature rows do NOT populate the Entities list (only datum planes and whole parts do), so a features-only pick fails verification and the tool cancels instead of committing. Kept so that behaviour is tested through the tool, not assumed.',
+          },
+          partLabel: {
+            type: 'string',
+            description: 'Optional whole-part label from the Parts section (e.g. "Part 1") to add as one boundary entity, picked by Parts-section tree row. Picked after faces and datumPlanes.',
           },
           operation: {
             type: 'string',
@@ -3763,19 +3777,19 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
             description: 'Optional: set the dialog\'s "Keep tools" checkbox (left unchanged when omitted).',
           },
         },
-        required: ['faces'],
+        required: [],
       },
       handler: async (args) => {
-        const rawFaces = args.faces;
-        if (!Array.isArray(rawFaces) || rawFaces.length < 2) {
-          throw new OnshapeError('validation', `faces must be an array of at least 2 {x, y} viewport points, got ${Array.isArray(rawFaces) ? rawFaces.length : typeof rawFaces}`, undefined, 'Pass at least 2 face centers from a fresh take_screenshot.');
-        }
-        const faces: Array<{ x: number; y: number }> = rawFaces.map((f, i) => {
+        const faces: Array<{ x: number; y: number }> = Array.isArray(args.faces) ? (args.faces as unknown[]).map((f: unknown, i: number) => {
           if (!f || typeof f !== 'object') throw new OnshapeError('validation', `faces[${i}] must be an {x, y} object`, undefined, 'Pass face centers as {x, y} viewport-pixel objects.');
-          const x = asNumber((f as Record<string, unknown>).x, `faces[${i}].x`);
-          const y = asNumber((f as Record<string, unknown>).y, `faces[${i}].y`);
-          return { x, y };
-        });
+          return { x: asNumber((f as Record<string, unknown>).x, `faces[${i}].x`), y: asNumber((f as Record<string, unknown>).y, `faces[${i}].y`) };
+        }) : [];
+        const datumPlanes: string[] = Array.isArray(args.datumPlanes) ? (args.datumPlanes as unknown[]).map((p: unknown, i: number) => asString(p, `datumPlanes[${i}]`)) : [];
+        const features: string[] = Array.isArray(args.features) ? (args.features as unknown[]).map((f: unknown, i: number) => asString(f, `features[${i}]`)) : [];
+        const partLabel = args.partLabel !== undefined && args.partLabel !== null && args.partLabel !== '' ? asString(args.partLabel, 'partLabel') : undefined;
+        if (faces.length + datumPlanes.length + features.length + (partLabel ? 1 : 0) < 2) {
+          throw new OnshapeError('validation', `create_enclose needs at least 2 selections across faces (${faces.length}), datumPlanes (${datumPlanes.length}), features (${features.length}) and partLabel (${partLabel ?? 'none'})`, undefined, 'Pass faces and/or datumPlanes (e.g. the shelled part plus the closing "Top" plane).');
+        }
         const operation = args.operation !== undefined ? asString(args.operation, 'operation') : 'New';
         if (!['New', 'Add', 'Remove', 'Intersect'].includes(operation)) {
           throw new OnshapeError('validation', `Unsupported operation "${operation}"`, undefined, 'Use one of: New, Add, Remove, Intersect.');
@@ -3911,6 +3925,69 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
             selectedFaces.push(selectResult ?? { x: face.x, y: face.y, attempts: 1 });
           }
 
+          // 5b. Datum planes and whole part: picked by feature-tree row (the
+          //     reliable route — viewport clicks on a plane glyph are not).
+          //     Planes are valid Enclose boundaries; a whole part is tried as
+          //     one boundary entity. Authority is the Entities count growing
+          //     by one and the new entry naming the picked entity.
+          const pickTreeRow = async (label: string, inParts: boolean): Promise<string> => {
+            const beforeCount = await readEntityCount();
+            if (beforeCount < 0) throw new OnshapeError('not_supported', 'The Entities field disappeared while picking tree rows — the dialog may have closed. Not committing.', undefined, 'Reopen Enclose and retry.');
+            await shimAny.clickAt(entitiesField.x, entitiesField.y);
+            await sleep(500);
+            const pos = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => {
+              const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
+              const scoped = ${inParts ? 'all' : 'all'};
+              const idx = ${inParts ? 'all.findIndex(e => /^Parts/.test((e.textContent || "").trim()))' : '-1'};
+              const pool = ${inParts ? '(idx === -1 ? [] : all.slice(idx + 1))' : 'all'};
+              const el = pool.find(e => (e.querySelector('.os-list-item-name')?.textContent || '').trim() === ${JSON.stringify(label)});
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              if (r.width < 5 || r.height < 5) return null;
+              return { x: Math.round(r.x + r.width * 0.4), y: Math.round(r.y + r.height / 2) };
+            })()`) ?? null;
+            if (!pos) {
+              await cancelOpenDialog(shimAny).catch(() => {});
+              throw new OnshapeError('not_supported', `No feature-tree row exactly named "${label}"${inParts ? ' in the Parts section' : ''} — cannot pick it for Enclose. Not guessing.`, undefined, 'Inspect the feature tree and retry.');
+            }
+            await shimAny.clickAt(pos.x, pos.y);
+            let afterCount = beforeCount;
+            for (let i = 0; i < 8; i++) {
+              await sleep(500);
+              afterCount = await readEntityCount();
+              if (afterCount === beforeCount + 1) break;
+              if (afterCount > beforeCount + 1) break;
+            }
+            if (afterCount !== beforeCount + 1) {
+              await cancelOpenDialog(shimAny).catch(() => {});
+              throw new OnshapeError('not_supported', `Clicking the "${label}" tree row did not add an Entities entry (before: ${beforeCount}, after: ${afterCount}). Not committing a partial selection.`, undefined, 'Inspect the open Enclose dialog and retry.');
+            }
+            const texts = await readEntityTexts();
+            const entry = texts[texts.length - 1] ?? '';
+            if (!new RegExp(label, 'i').test(entry)) {
+              await cancelOpenDialog(shimAny).catch(() => {});
+              throw new OnshapeError('not_supported', `Clicking the "${label}" tree row added "${entry || '(unknown entry)'}" to Enclose Entities, not "${label}". Not committing.`, undefined, 'Inspect the open Enclose dialog and retry.');
+            }
+            return entry;
+          };
+          const selectedPlanes: string[] = [];
+          for (const plane of datumPlanes) {
+            const entry = await pickTreeRow(plane, false);
+            if (!/plane/i.test(entry)) {
+              await cancelOpenDialog(shimAny).catch(() => {});
+              throw new OnshapeError('not_supported', `Tree row "${plane}" added "${entry}" — expected a "<Plane> plane" entry. Not committing.`, undefined, 'Use a datum plane name as it appears in the tree (e.g. "Top").');
+            }
+            selectedPlanes.push(entry);
+          }
+          const selectedFeatures: string[] = [];
+          for (const feature of features) {
+            selectedFeatures.push(await pickTreeRow(feature, false));
+          }
+          let selectedPart = '';
+          if (partLabel) {
+            selectedPart = await pickTreeRow(partLabel, true);
+          }
+
           // 6. set Keep tools when requested
           if (keepTools !== undefined) {
             const state = await shimAny.evaluate<{ checked: boolean; x: number; y: number } | null>(`(() => {
@@ -3968,13 +4045,13 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           }
           await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Enclose');
 
-          return { newFeatures, encloseLabel, operation, selectedFaces };
+          return { newFeatures, encloseLabel, operation, selectedFaces, selectedPlanes, selectedFeatures, selectedPart };
         }, { kind: 'write' });
 
         return {
           content: [{
             type: 'text',
-            text: `enclose (${applied.operation}): ${applied.selectedFaces.length} face(s) selected via Enclose control "${applied.encloseLabel}" at ${applied.selectedFaces.map((f) => `(${f.x}, ${f.y})`).join(', ')} — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (green, dialog closed).`,
+            text: `enclose (${applied.operation}): ${applied.selectedFaces.length} face(s) selected via Enclose control "${applied.encloseLabel}" at ${applied.selectedFaces.map((f) => `(${f.x}, ${f.y})`).join(', ')}${applied.selectedPlanes.length ? `, plane(s): ${applied.selectedPlanes.join(', ')}` : ''}${applied.selectedFeatures.length ? `, feature(s): ${applied.selectedFeatures.join(', ')}` : ''}${applied.selectedPart ? `, part: ${applied.selectedPart}` : ''} — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (green, dialog closed).`,
           }],
         };
       },

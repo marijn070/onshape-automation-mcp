@@ -523,6 +523,78 @@ async function pickViewportEntryFine(shimAny: typeof shim, paramId: string): Pro
   return false;
 }
 
+/** Entry texts currently populated in a Bend query field. */
+async function readQueryEntries(shimAny: typeof shim, paramId: string): Promise<string[]> {
+  const state = await shimAny.evaluate<string[]>(
+    `(() => [...document.querySelectorAll('[data-parameter-id="${paramId}"] .os-param-selection-list-entry')].map(e => (e.textContent || '').trim().replace(/\\s+/g, ' ')))()`,
+  );
+  return state ?? [];
+}
+
+/** Remove the populated entry from a query field via its delete affordance. */
+async function clearQueryEntry(shimAny: typeof shim, paramId: string): Promise<void> {
+  const del = await shimAny.evaluate<{ x: number; y: number } | null>(
+    `(() => { const d = document.querySelector('[data-parameter-id="${paramId}"] .os-param-selection-list-entry-delete'); if (!d) return null; const r = d.getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+  );
+  if (del) { await shimAny.clickAt(del.x, del.y); await sleep(400); }
+}
+
+/** Focus a query list so subsequent canvas clicks populate it. */
+async function focusQueryList(shimAny: typeof shim, paramId: string): Promise<boolean> {
+  const queryPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+    `(() => {
+      const el = document.querySelector('[data-parameter-id="${paramId}"] .os-param-query-list');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width < 5 || r.height < 5) return null;
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + 10) };
+    })()`,
+  );
+  if (!queryPos) return false;
+  await shimAny.clickAt(queryPos.x, queryPos.y);
+  await sleep(600);
+  return true;
+}
+
+/** Collect viewport points that populate a Bend query field with an entry owned by
+ *  `ownerName` (e.g. "Edge of Sheet metal model 1"). Any-entry acceptance is not
+ *  enough: the first canvas hit can be a sketch edge or an unrelated face, and
+ *  entries are indistinguishable by text alone, so candidates are kept as points
+ *  and the caller pair-tests them against the live regen state. Coarse grid first,
+ *  then fine columns for thin bend-line edges. Returns up to `maxCandidates`
+ *  distinct hit points, leaving the field empty. */
+async function scanQueryCandidates(shimAny: typeof shim, paramId: string, ownerName: string, maxCandidates: number): Promise<Array<{ x: number; y: number }>> {
+  const candidates: Array<{ x: number; y: number }> = [];
+  const seen = new Set<string>();
+  const probe = async (x: number, y: number): Promise<void> => {
+    if (candidates.length >= maxCandidates) return;
+    await shimAny.clickAt(x, y);
+    await sleep(450);
+    const entries = await readQueryEntries(shimAny, paramId);
+    if (entries.length === 0) return;
+    if (entries.some((e) => e.includes(ownerName)) && !seen.has(`${x},${y}`)) {
+      seen.add(`${x},${y}`);
+      candidates.push({ x, y });
+    }
+    await clearQueryEntry(shimAny, paramId);
+  };
+  if (!(await focusQueryList(shimAny, paramId))) return candidates;
+  for (let y = 140; y <= 680 && candidates.length < maxCandidates; y += 40) {
+    for (let x = 580; x <= 1240 && candidates.length < maxCandidates; x += 40) {
+      await probe(x, y);
+    }
+  }
+  if (candidates.length < maxCandidates && (await focusQueryList(shimAny, paramId))) {
+    for (const x of [900, 700, 580]) {
+      for (let y = 140; y <= 680 && candidates.length < maxCandidates; y += 4) {
+        await probe(x, y);
+      }
+    }
+  }
+  await clearQueryEntry(shimAny, paramId);
+  return candidates;
+}
+
 export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn): ToolSpec[] {
   return [
     {
@@ -1151,11 +1223,40 @@ export function makeSheetMetalTools(shimAny: typeof shim, schedule: ScheduleFn):
             if (queryIds.length === 0) {
               throw new OnshapeError('not_supported', 'Bend dialog opened but no query fields were found in the live DOM — not committing.', undefined, 'Inspect the open dialog, then retry.');
             }
-            for (const qid of queryIds) {
-              if ((await queryState(shimAny, qid)).entries >= 1) continue;
-              if (!(await pickViewportEntry(shimAny, qid)) && !(await pickViewportEntryFine(shimAny, qid))) {
-                throw new OnshapeError('not_supported', `Could not populate the Bend \`${qid}\` query by viewport picking.`, undefined, 'Fit/zoom the view so the base feature is visible, then retry.');
+            // Entry text alone cannot distinguish the corner bend line from any
+            // other model edge, and the first canvas hit can be a sketch edge or
+            // the wrong face — so collect owner-filtered candidate points for
+            // both queries, then pair-test them against the live regen state
+            // until a pair actually builds. Never commit on a regen error.
+            const bendCandidates = await scanQueryCandidates(shimAny, 'bendReference', sketchName, 6);
+            const faceCandidates = await scanQueryCandidates(shimAny, 'face', sketchName, 6);
+            if (bendCandidates.length === 0 || faceCandidates.length === 0) {
+              throw new OnshapeError('not_supported', `Could not populate the Bend queries with entries owned by "${sketchName}" (bend candidates: ${bendCandidates.length}, face candidates: ${faceCandidates.length}).`, undefined, 'Fit/zoom the view so the base feature is visible, then retry.');
+            }
+            let picked = false;
+            let pairsTried = 0;
+            for (const bend of bendCandidates) {
+              if (picked) break;
+              for (const face of faceCandidates) {
+                if (picked || pairsTried >= 24) break;
+                pairsTried += 1;
+                await clearQueryEntry(shimAny, 'bendReference');
+                await clearQueryEntry(shimAny, 'face');
+                if (!(await focusQueryList(shimAny, 'bendReference'))) break;
+                await shimAny.clickAt(bend.x, bend.y);
+                await sleep(450);
+                if (!(await focusQueryList(shimAny, 'face'))) break;
+                await shimAny.clickAt(face.x, face.y);
+                await sleep(700);
+                if ((await readQueryEntries(shimAny, 'bendReference')).length >= 1
+                  && (await readQueryEntries(shimAny, 'face')).length >= 1
+                  && !(await hasRegenError(shimAny))) {
+                  picked = true;
+                }
               }
+            }
+            if (!picked) {
+              throw new OnshapeError('not_supported', `No bendReference/face candidate pair from "${sketchName}" built without a regen error (tried ${pairsTried} pair(s) — the corner bend line or its face may not be pickable in the current view).`, undefined, 'Check the view so both the bend line and the face to bend are pickable, then retry.');
             }
             await setNumericParam(shimAny, 'bendAngle', angle, 'Sheet metal bend');
             await assertNoRegenError(shimAny, 'Sheet metal bend');

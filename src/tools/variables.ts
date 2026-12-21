@@ -115,14 +115,12 @@ function studioKeyForChar(ch: string): { code: string; key: string; shift: boole
   return map[ch] ?? null;
 }
 
-/** Type `text` into the currently focused input via real CDP key events. Caller must have validated chars. */
+/** Type `text` into the currently focused, selected input via CDP Input.insertText (keyDown/keyUp without a 'char' event is dropped by React-controlled inputs). Validates all chars first; caller must have focused and selected the input. */
 async function typeText(shimAny: typeof shim, text: string): Promise<void> {
   for (const ch of text) {
-    const kc = studioKeyForChar(ch);
-    if (!kc) throw new OnshapeError('validation', `Unsupported character "${ch}" in the text — only letters, digits and the punctuation - _ . , + = [ ] { } ; : ' \" / ? \\ | ~ ! @ # $ % ^ & * ( ) are supported`);
-    await shimAny.pressKey(kc.code, kc.key, kc.shift);
-    await sleep(60);
+    if (!studioKeyForChar(ch)) throw new OnshapeError('validation', `Unsupported character "${ch}" in the text — only letters, digits and the punctuation - _ . , + = [ ] { } ; : ' \" / ? \\ | ~ ! @ # $ % ^ & * ( ) are supported`);
   }
+  await shimAny.insertText(text);
 }
 
 export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): ToolSpec[] {
@@ -142,7 +140,7 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
     },
     {
       name: 'set_variable',
-      description: 'Set a variable in the currently open Variable Studio: locates the studio row, clicks its value input, types the new value via real CDP key events and verifies it. Browser-driven — the active tab must show the Variable Studio in the current viewport. Clicks/typing use viewport-relative CDP coordinates (viewport-pixel caveats — the studio must be visible and not scrolled out of range). Side effect: mutates the open Variable Studio (and any linked document values it drives) — the studio is saved via an explicit save/OK control when one resolves in the live DOM, otherwise the value is reported as set-in-field but may require a manual save.',
+      description: 'Set a variable in the currently open Variable Studio: locates the studio row, clicks its value input, types the new value via CDP Input.insertText (per-char keyDown/keyUp events are dropped by the React-controlled numeric input) and verifies it. Browser-driven — the active tab must show the Variable Studio in the current viewport. Clicks/typing use viewport-relative CDP coordinates (viewport-pixel caveats — the studio must be visible and not scrolled out of range). Side effect: mutates the open Variable Studio (and any linked document values it drives) — the studio is saved via an explicit save/OK control when one resolves in the live DOM, otherwise the value is reported as set-in-field but may require a manual save.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -197,12 +195,16 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
             throw new OnshapeError('not_supported', `Clicked the value input for "${name}" but it could not be focused — the studio layout may have changed. Not typing blindly.`, undefined, 'Take a screenshot to verify the studio, then retry.');
           }
 
-          // 4. type the new value via real CDP key events
-          for (const ch of valueStr) {
-            const kc = keyForChar(ch)!;
-            await shimAny.pressKey(kc.code, kc.key);
-            await sleep(60);
-          }
+          // 4. Type the new value via CDP Input.insertText into the focused,
+          // selected input. Per-char pressKey (keyDown/keyUp without a 'char'
+          // event) is dropped by the React-controlled os-param-number input —
+          // verified live: the field stayed "0 mm" after a Digit2 pressKey,
+          // while insertText set it and Tab committed it as "2 mm".
+          await shimAny.insertText(valueStr);
+          await sleep(200);
+          // Commit the field (blur) so the studio parses e.g. "2" -> "2 mm".
+          await shimAny.pressKey('Tab', 'Tab');
+          await sleep(400);
 
           // 5. verify the field now shows the new value
           const readBack = await shimAny.evaluate<{ found: boolean; value: string }>(`(() => {
@@ -221,7 +223,9 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
             throw new OnshapeError('not_supported', `Variable "${name}" could not be read back after typing — the studio row disappeared. Not claiming success.`, undefined, 'Take a screenshot to verify the studio state.');
           }
           const actual = readBack.value;
-          if (Number(actual) !== value) {
+          // Committed numeric fields render with a unit suffix ("2.5 mm");
+          // compare the leading numeric part, not Number("2.5 mm") (NaN).
+          if (Number.isNaN(Number.parseFloat(actual)) || Number.parseFloat(actual) !== value) {
             throw new OnshapeError('not_supported', `Typed "${valueStr}" into "${name}" but the field now shows "${actual}" — the value was NOT set. Not claiming success.`, undefined, 'Inspect the studio (or take a screenshot) and retry; do not assume the value was written.');
           }
 
@@ -271,12 +275,12 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
     },
     {
       name: 'create_variable_studio',
-      description: 'Create a new Variable Studio in the current document via the live UI: Variable Studio toolbar button (resolved from the live DOM) → new-studio dialog → type the studio name into the name field → click the Create/OK button → verify the new studio state. Browser-driven — the active tab must show the Onshape workspace. Clicks/typing use viewport-relative CDP coordinates (viewport-pixel caveats — the toolbar and dialog must be visible and not scrolled out of range). Side effect: creates a new Variable Studio in the current document (and adds it to the workspace) — this is not undoable from here.',
+      description: 'Create a new Variable Studio in the current document via the live UI: click the bottom-left + button → choose "Variable Studio" (this creates the studio immediately and opens it — there is no Create dialog) → type the studio name into the "Variable Studio name" field in the open studio → blur the field and verify the name persists (name input value and/or tab label). Browser-driven — the active tab must show the Onshape workspace. Clicks/typing use viewport-relative CDP coordinates (viewport-pixel caveats — the + button, menu, and open studio must be visible and not scrolled out of range). Side effect: creates a new Variable Studio in the current document (and adds it to the workspace) — this is not undoable from here.',
       inputSchema: {
         type: 'object',
         properties: {
           name: { type: 'string', description: "Name for the new Variable Studio. Letters, digits and common punctuation ( - _ . , + = [ ] { } ; : ' ' / ? \\ | ~ ! @ # $ % ^ & * ( ) ) are supported by the CDP typing path." },
-          description: { type: 'string', description: "Optional. Typed into the dialog's description field when one exists in the live DOM; skipped and reported when the dialog shows no description field." },
+          description: { type: 'string', description: "Optional. Typed into a description field in the open studio when one exists in the live DOM; skipped and reported when the studio shows no description field." },
         },
         required: ['name'],
       },
@@ -298,28 +302,52 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
         }
 
         const outcome = await schedule(async () => {
-          // 1. resolve the Variable Studio toolbar control from the live DOM — never guess
-          const btn = await shimAny.evaluate<{ label: string; x: number; y: number } | null>(`(() => {
-            const btns = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], a, [role="tab"]')];
-            const hits = [];
-            for (const b of btns) {
-              const label = (b.textContent || b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
-              if (!/variable/i.test(label)) continue;
-              if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
-              const r = b.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) continue;
-              if (r.bottom <= 0 || r.right <= 0) continue;
-              hits.push({ label: label.slice(0, 60), x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) });
-            }
-            return hits[0] ?? null;
-          })()`);
-          if (!btn) {
-            throw new OnshapeError('not_supported', 'Could not find a Variable Studio control in the live DOM — the toolbar may be in a different state or the naming may differ. Not guessing coordinates.', undefined, 'Take a screenshot to verify the toolbar state, then retry.');
+          // 1. Resolve and click the bottom-left + button (same flow as create_part_studio)
+          const plusBtn = await shimAny.evaluate<{ x: number; y: number } | null>(
+            `(() => {
+              const use = document.querySelector('use[href="#svg-icon-plus-button"]');
+              if (!use) return null;
+              const host = use.closest('button, [role="button"], .os-tab-button, svg');
+              const el = host || use;
+              const r = el.getBoundingClientRect();
+              if (r.width < 1 || r.height < 1) return null;
+              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+            })()`,
+            30_000,
+          );
+          if (!plusBtn || !plusBtn.x || !plusBtn.y) {
+            throw new OnshapeError('not_supported', 'Could not locate the bottom-left + button (use[href="#svg-icon-plus-button"]) — the tab bar layout may have changed.', undefined, 'Take a screenshot, find the + button, and update the selector in create_variable_studio.');
           }
-          await shimAny.clickAt(btn.x, btn.y);
+          await shimAny.clickAt(plusBtn.x, plusBtn.y);
+
+          // 2. Find and click the "Variable Studio" menu item (allow retry while the menu opens)
+          let menuItem: { x: number; y: number } | null | undefined = null;
+          for (let i = 0; i < 12; i++) {
+            await sleep(500);
+            menuItem = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => {
+                const items = [...document.querySelectorAll('.dropdown-item, [role="menuitem"]')];
+                for (const el of items) {
+                  const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+                  if (!/^(create\\s+)?variable studio$/i.test(t)) continue;
+                  const r = el.getBoundingClientRect();
+                  if (r.width < 5 || r.height < 5) return null;
+                  return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+                }
+                return null;
+              })()`,
+              15_000,
+            );
+            if (menuItem && menuItem.x) break;
+          }
+          if (!menuItem || !menuItem.x || !menuItem.y) {
+            throw new OnshapeError('not_supported', 'The + menu opened but "Variable Studio" was not found — the menu/item name may have changed. The menu may still be open; dismiss it (click the canvas or press Escape) before retrying.', undefined, 'Take a screenshot with the menu open, find the item, and update the selector in create_variable_studio.');
+          }
+          await shimAny.clickAt(menuItem.x, menuItem.y);
           await sleep(1500);
 
-          // 2. wait for the new-studio dialog (name field) to open
+          // 3. Wait for the studio created by the menu click to open — there is
+          // no Create dialog; the name field lives in the open studio itself.
           let nameInput: { x: number; y: number } | null = null;
           for (let i = 0; i < 25; i++) {
             const found = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => {
@@ -333,10 +361,10 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
             await sleep(400);
           }
           if (!nameInput) {
-            throw new OnshapeError('not_supported', 'The Variable Studio dialog did not open after clicking the Variable Studio control — the toolbar may be in a different state (e.g. a studio is already open or the feature is unavailable for this document).', undefined, 'Take a screenshot to verify the viewport state, then retry or create the studio manually in the UI.');
+            throw new OnshapeError('not_supported', 'The Variable Studio did not open after clicking the Variable Studio menu item — the menu item may be in a different state (e.g. a studio is already open or the feature is unavailable for this document).', undefined, 'Take a screenshot to verify the viewport state, then retry or create the studio manually in the UI.');
           }
 
-          // 3. focus + select the name field
+          // 4. focus + select the name field
           await shimAny.clickAt(nameInput.x, nameInput.y);
           await sleep(250);
           const focusRes = await shimAny.evaluate<{ focused: boolean }>(`(() => {
@@ -347,22 +375,46 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
             return { focused: document.activeElement === input };
           })()`);
           if (!focusRes || !focusRes.focused) {
-            throw new OnshapeError('not_supported', 'The Variable Studio name field could not be focused — the dialog layout may have changed. Not typing blindly.', undefined, 'Take a screenshot to verify the dialog state, then retry.');
+            throw new OnshapeError('not_supported', 'The Variable Studio name field could not be focused — the studio layout may have changed. Not typing blindly.', undefined, 'Take a screenshot to verify the studio state, then retry.');
           }
 
-          // 4. type the studio name via real CDP key events
+          // 5. type the studio name via CDP insertText into the focused field
           await typeText(shimAny, name);
 
-          // 5. verify the field holds the name
-          const readBack = await shimAny.evaluate<{ value: string }>(`(() => {
-            const input = [...document.querySelectorAll('input.os-param-text')].find((i) => i.placeholder === 'Variable Studio name');
-            return { value: input ? (input.value || '').trim() : '' };
-          })()`);
-          if (!readBack || readBack.value !== name) {
-            throw new OnshapeError('not_supported', `Typed "${name}" into the name field but the field shows "${readBack?.value ?? '(missing)'}" — the name was NOT accepted. Not claiming success.`, undefined, 'Inspect the dialog (take a screenshot) and retry.');
+          // 6. Blur the field (insertText does not persist until blur) and poll
+          // for the name to persist. Persisted means the name input value is
+          // exactly the requested name OR a tab label (.os-tab-name) is exactly
+          // the requested name — never a bare document textContent substring.
+          const persistedCheck = async (): Promise<boolean> => {
+            const res = await shimAny.evaluate<{ persisted: boolean }>(`(() => {
+              const name = ${JSON.stringify(name)};
+              const input = [...document.querySelectorAll('input.os-param-text')].find((i) => i.placeholder === 'Variable Studio name');
+              const inputOk = !!input && (input.value || '').trim() === name;
+              const tabOk = [...document.querySelectorAll('.os-tab-bar-tab .os-tab-name')].some((el) => (el.textContent || '').trim() === name);
+              return { persisted: inputOk || tabOk };
+            })()`);
+            return !!res?.persisted;
+          };
+          const pollPersisted = async (attempts: number, intervalMs: number): Promise<boolean> => {
+            for (let i = 0; i < attempts; i++) {
+              if (await persistedCheck()) return true;
+              if (i < attempts - 1) await sleep(intervalMs);
+            }
+            return false;
+          };
+          await shimAny.pressKey('Tab', 'Tab');
+          await sleep(300);
+          let persisted = await pollPersisted(20, 400); // ~8s
+          if (!persisted) {
+            // Fallback blur path if Tab moved focus without committing.
+            await shimAny.evaluate(`(() => { if (document.activeElement && typeof document.activeElement.blur === 'function') document.activeElement.blur(); })()`);
+            persisted = await pollPersisted(5, 400); // ~2s more, ~10s total
+          }
+          if (!persisted) {
+            throw new OnshapeError('not_supported', `Typed "${name}" into the Variable Studio name field and blurred it, but the name did not persist within ~10s — neither the name input nor a tab label shows exactly "${name}". The studio was created but its name was NOT changed; not claiming success.`, undefined, 'Inspect the open studio (take a screenshot) and rename it manually, or retry with a different name.');
           }
 
-          // 6. optional description field — resolve from live DOM; skip (and report) when absent
+          // 7. optional description field — resolve from the open studio; skip (and report) when absent
           let descriptionSkipped = false;
           if (description != null) {
             const descField = await shimAny.evaluate<{ found: boolean; x: number; y: number }>(`(() => {
@@ -387,6 +439,7 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
               })()`);
               if (dFocus?.focused) {
                 await typeText(shimAny, description);
+                try { await shimAny.pressKey('Tab', 'Tab'); } catch { /* description blur is best-effort */ }
               } else {
                 descriptionSkipped = true;
               }
@@ -395,53 +448,56 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
             }
           }
 
-          // 7. resolve the Create/OK button from the live DOM
-          const okBtn = await shimAny.evaluate<{ label: string; x: number; y: number } | null>(`(() => {
-            const btns = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], input[type="submit"], a')];
-            const hits = [];
-            for (const b of btns) {
-              const label = (b.textContent || b.value || b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
-              if (!label || !/^(create|ok|confirm|done|apply|save|finish)/i.test(label)) continue;
-              if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
-              const r = b.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) continue;
-              if (r.bottom <= 0 || r.right <= 0) continue;
-              hits.push({ label: label.slice(0, 40), x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) });
-            }
-            return hits[0] ?? null;
-          })()`);
-          if (!okBtn) {
-            throw new OnshapeError('not_supported', 'Could not find a Create/OK button in the live DOM — the dialog may not be in a state where creation can proceed.', undefined, 'Take a screenshot to verify the dialog state, then retry or create the studio manually in the UI.');
-          }
-          await shimAny.clickAt(okBtn.x, okBtn.y);
-          await sleep(1500);
-
-          // 8. verify the studio was created — the name now appears in the workspace DOM
-          let verified = false;
-          for (let i = 0; i < 15; i++) {
-            const visible = await shimAny.evaluate<boolean>(`(() => {
-              const name = ${JSON.stringify(name)};
-              return document.body && document.body.textContent ? document.body.textContent.includes(name) : false;
+          // 8. Create/OK only if a dialog is actually present. The normal flow
+          // has no dialog (the menu click already created the studio), so this
+          // is a non-fatal, dialog-scoped opportunistic click — absence is
+          // expected and is not an error.
+          let dialogButtonClicked: string | null = null;
+          try {
+            const okBtn = await shimAny.evaluate<{ label: string; x: number; y: number } | null>(`(() => {
+              const dialogs = [...document.querySelectorAll('[role="dialog"], .os-dialog, .modal, .popup, .dialog')];
+              for (const dlg of dialogs) {
+                const btns = [...dlg.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], input[type="submit"], a')];
+                for (const b of btns) {
+                  const label = (b.textContent || b.value || b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
+                  if (!label || !/^(create|ok|confirm|done|apply|save|finish)/i.test(label)) continue;
+                  if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+                  const r = b.getBoundingClientRect();
+                  if (r.width < 5 || r.height < 5 || r.bottom <= 0 || r.right <= 0) continue;
+                  return { label: label.slice(0, 40), x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+                }
+              }
+              return null;
             })()`);
-            if (visible) { verified = true; break; }
-            await sleep(800);
+            if (okBtn) {
+              await shimAny.clickAt(okBtn.x, okBtn.y);
+              dialogButtonClicked = okBtn.label;
+              await sleep(1000);
+            }
+          } catch {
+            // Opportunistic dialog commit: a failed click must not mask the
+            // already-verified persisted name; the re-check below decides.
+            dialogButtonClicked = null;
           }
 
-          return { ok: true, verified, okLabel: okBtn.label, descriptionSkipped };
+          // 9. Success requires the persisted-name check (name input value or
+          // tab label, exactly), re-confirmed after any dialog click.
+          if (!(await pollPersisted(10, 500))) {
+            throw new OnshapeError('not_supported', `The Variable Studio name "${name}" did not remain persisted after blur (and any dialog button click) — neither the name input nor a tab label shows exactly "${name}". The studio may exist under a default name; not claiming success.`, undefined, 'Take a screenshot to verify the workspace, or check the feature tree manually, then retry with a different name if needed.');
+          }
+
+          return { ok: true, dialogButtonClicked, descriptionSkipped };
         }, { kind: 'write' });
 
-        if (!outcome.verified) {
-          throw new OnshapeError('not_supported', `Clicked "${outcome.okLabel}" to create the studio but could not verify the studio "${name}" was created (the name never appeared in the live DOM). The studio may still have been created silently — do not assume.`, undefined, 'Take a screenshot to verify the workspace, or check the feature tree manually, then retry with a different name if the dialog is stuck.');
-        }
-
         const shot = await shimAny.captureScreenshot();
-        const skipped = outcome.descriptionSkipped ? ' Description was skipped: the dialog showed no description field.' : '';
+        const skipped = outcome.descriptionSkipped ? ' Description was skipped: the open studio showed no description field.' : '';
+        const dialogNote = outcome.dialogButtonClicked ? ` A dialog was present, so its "${outcome.dialogButtonClicked}" button was clicked.` : '';
         return {
           content: [
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `Variable Studio: "${name}" — created and verified (the name appears in the live DOM after clicking "${outcome.okLabel}").${skipped} Side effect: a new Variable Studio now exists in the current document. Screenshot attached.`,
+              text: `Variable Studio: "${name}" — created and verified (the name persisted after blur: name input value and/or tab label matches exactly).${dialogNote}${skipped} Side effect: a new Variable Studio now exists in the current document. Screenshot attached.`,
             },
           ],
         };

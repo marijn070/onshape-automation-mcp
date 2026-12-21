@@ -483,18 +483,27 @@ export async function clickAt(x: number, y: number, button: 'left' | 'right' = '
   await cdpCommand<unknown>(tab.webSocketDebuggerUrl, 'Input.dispatchMouseEvent', { ...opts, type: 'mouseReleased' }, 15_000);
 }
 
-/** Drag a rectangle: mouse press at (x1,y1), stepped moves to (x2,y2), release. */
+/** Drag from (x1,y1) to (x2,y2): hover the start point first (the sketch canvas tracks
+ *  hover before a press — pressing with no prior move can anchor the first point at the
+ *  last hovered spot, e.g. the toolbar, producing a degenerate/open profile that commits
+ *  but extrudes red), then press, stepped moves with small pauses, and release. */
 export async function dragMouse(x1: number, y1: number, x2: number, y2: number, steps = 8): Promise<void> {
   const tab = await resolveTab();
   const opts = { button: 'left' as const, clickCount: 1, modifiers: 0 };
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  await cdpCommand<unknown>(tab.webSocketDebuggerUrl, 'Input.dispatchMouseEvent', { ...opts, x: x1, y: y1, type: 'mouseMoved' }, 15_000);
+  await pause(120);
   await cdpCommand<unknown>(tab.webSocketDebuggerUrl, 'Input.dispatchMouseEvent', { ...opts, x: x1, y: y1, type: 'mousePressed' }, 15_000);
+  await pause(80);
   for (let i = 1; i <= steps; i++) {
     const t = i / steps;
     await cdpCommand<unknown>(tab.webSocketDebuggerUrl, 'Input.dispatchMouseEvent', {
       ...opts, x: Math.round(x1 + (x2 - x1) * t), y: Math.round(y1 + (y2 - y1) * t), type: 'mouseMoved',
     }, 15_000);
+    await pause(40);
   }
   await cdpCommand<unknown>(tab.webSocketDebuggerUrl, 'Input.dispatchMouseEvent', { ...opts, x: x2, y: y2, type: 'mouseReleased' }, 15_000);
+  await pause(100);
 }
 
 /** Double-click at viewport (x, y) — single-click with clickCount 1, then clickCount 2,
@@ -519,20 +528,30 @@ export async function hoverAt(x: number, y: number): Promise<void> {
   await cdpCommand<unknown>(tab.webSocketDebuggerUrl, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0, modifiers: 0 }, 15_000);
 }
 
+/** Mouse-wheel at viewport (x, y) — negative deltaY zooms in, positive zooms out. */
+export async function wheelAt(x: number, y: number, deltaY: number): Promise<void> {
+  const tab = await resolveTab();
+  await cdpCommand<unknown>(tab.webSocketDebuggerUrl, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY, modifiers: 0 }, 15_000);
+}
+
 /** Send text into the currently-focused editable field via CDP Input.insertText (reliable for text fields). */
 export async function insertText(text: string): Promise<void> {
   const tab = await resolveTab();
   await cdpCommand<unknown>(tab.webSocketDebuggerUrl, 'Input.insertText', { text }, 15_000);
 }
 
-/** Send a real CDP key down/up (real Input events — reliable for app shortcut handlers). */
+/** Send a real CDP key down/up (real Input events — reliable for app shortcut handlers).
+ *  Known keys carry their legacy virtual-key code: Onshape handlers that test
+ *  `event.keyCode` (e.g. the Search tools palette Enter-to-activate) ignore a
+ *  keyDown with virtual-key code 0. */
 export async function pressKey(code: string, key: string, shiftKey = false): Promise<void> {
   const tab = await resolveTab();
+  const vk = key === 'Enter' ? 13 : key === 'Escape' ? 27 : 0;
   await cdpCommand<unknown>(tab.webSocketDebuggerUrl, 'Input.dispatchKeyEvent', {
-    type: 'keyDown', key, code, shiftKey, windowsVirtualKeyCode: 0, nativeVirtualKeyCode: 0,
+    type: 'keyDown', key, code, shiftKey, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
   }, 15_000);
   await cdpCommand<unknown>(tab.webSocketDebuggerUrl, 'Input.dispatchKeyEvent', {
-    type: 'keyUp', key, code, shiftKey, windowsVirtualKeyCode: 0, nativeVirtualKeyCode: 0,
+    type: 'keyUp', key, code, shiftKey, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
   }, 15_000);
 }
 

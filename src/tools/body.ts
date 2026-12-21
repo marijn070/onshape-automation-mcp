@@ -676,7 +676,7 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
       name: 'edit_fillet',
       description:
         'Edit an EXISTING fillet in the current Part Studio via CDP — modifies the fillet in place (does not create a new feature). ' +
-        'Flow: validate (plane="top", filletName, edgeX/edgeY, radius>0) → locate the fillet in the feature tree (by name) → DOUBLE-CLICK the tree item (opens the edit dialog) → wait for the dialog to open ("Entities to fillet" field rendered) → CLICK IN THE LIST (edit mode: the list section is not auto-activated — the click activates it per the Onshape UI) → SELECT THE EDGE in the 3D viewport (selectEdgeAt: hover-confirm → one click → verified color/coverage change — the viewport stays visible, dialog is left-docked) → verify the dialog field now lists the edge → type the radius → commit OK → verify the tree no longer shows the fillet in red/error state → screenshot. ' +
+        'Flow: validate (plane="top", filletName, edgeX/edgeY, radius>0) → locate the fillet in the feature tree (by name) → DOUBLE-CLICK the tree item (opens the edit dialog) → wait for the dialog to open ("Entities to fillet" field rendered) → RETAIN the dialog\'s pre-populated edge (edit mode opens with the fillet\'s edge already listed — re-clicking it toggles it OFF; edgeX/edgeY are only used if the dialog opens empty, in which case: click in the list → selectEdgeAt hover-confirm → verify the field lists the edge) → type the radius → commit OK → poll for the dialog to close → verify the tree feature count is unchanged and the fillet is not in red/error state → screenshot. ' +
         'This is a best-effort drive of an existing body via CDP: the fillet control, field, and OK button are resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. ' +
         'Coordinates are viewport-pixel, camera-dependent — take a FRESH take_screenshot before passing edgeX/edgeY. The edge must be visible in the viewport; an occluded/off-screen edge cannot be selected and the tool does not guess. ' +
         'Side effect on the current Part Studio on success — the fillet is edited in place (the dialog commits the edit; confirm in the returned screenshot). ' +
@@ -786,55 +786,67 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
             throw new OnshapeError('not_supported', `Double-clicking "${item.name}" in the feature tree did not open the edit dialog (no "Entities to fillet" field rendered). Close any stray dialog and retry.`, undefined, 'Take a screenshot and inspect the feature tree; verify the double-click behavior in the live UI.');
           }
 
-          // 3. click INSIDE the "Entities to fillet" list field — in EDIT mode the list section is
-          // NOT auto-activated; the click is required before edge selection registers (verified live).
-          const field = await shimAny.evaluate<{ x: number; y: number } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.os-param-query-list')];
-              for (const el of els) {
-                const t = (el.textContent || '').trim();
-                if (/entities to fillet/i.test(t)) {
-                  const r = el.getBoundingClientRect();
-                  if (r.width < 5 || r.height < 5) return null;
-                  return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-                }
-              }
-              return null;
-            })()`,
-          );
-          if (!field) {
-            throw new OnshapeError('not_supported', 'The edit dialog opened but the "Entities to fillet" field could not be located — cannot activate the list section.', undefined, 'Take a screenshot and inspect the dialog.');
-          }
-          await shimAny.clickAt(field.x, field.y);
-          await sleep(800);
-
-          // 4. select the edge in the 3D viewport — hover-confirm → one click → verified color change.
-          // The dialog is LEFT-docked and does NOT cover the viewport.
-          const select = await selectEdgeAt(shimAny, edgeX, edgeY, { maxAttempts: 6, searchRadiusPx: 22 });
-          await sleep(400);
-
-          // 5. verify the dialog field now lists the edge — never commit empty
-          let entityCheck: { found: boolean; text: string } | undefined;
-          for (let i = 0; i < 16; i++) {
-            await sleep(1000);
-            entityCheck = await shimAny.evaluate<{ found: boolean; text: string }>(
+          // 3. In EDIT mode the dialog opens with the fillet's existing edge ALREADY listed
+          // in "Entities to fillet". Re-clicking that edge toggles it OFF (verified live:
+          // field went empty, tree row went red, selectEdgeAt threw "click produced NO
+          // highlight"), so a pre-populated field must be RETAINED, never re-selected.
+          // Only fall back to viewport re-selection if the dialog opens with it empty.
+          const readEntities = async (): Promise<{ found: boolean; text: string }> => {
+            const r = await shimAny.evaluate<{ found: boolean; text: string }>(
               `(() => {
                 const els = [...document.querySelectorAll('.os-param-query-list')];
-                let dialogCount = [...document.querySelectorAll('[role="dialog"], .dialog, .os-panel, .os-dialog')].filter(d => d.getBoundingClientRect().width > 50).length;
                 for (const el of els) {
                   const t = (el.textContent || '').trim().replace(/\\s+/g, ' ');
                   const m = /entities to fillet/i.exec(t);
                   if (!m) continue;
                   const after = t.slice(m.index + m[0].length).trim();
-                  if (after.length > 4) return { found: true, text: t.slice(0, 160), dialogCount };
+                  if (after.length > 4) return { found: true, text: t.slice(0, 160) };
                 }
-                return { found: false, text: els.length ? (els[0].textContent || '').trim().slice(0, 80) : '(no els)', dialogCount, els: els.length };
+                return { found: false, text: els.length ? (els[0].textContent || '').trim().slice(0, 80) : '(no els)' };
               })()`,
             );
-            if (entityCheck?.found) break;
+            return r ?? { found: false, text: '(no els)' };
+          };
+          let entityCheck: { found: boolean; text: string } = { found: false, text: '' };
+          for (let i = 0; i < 10; i++) {
+            await sleep(700);
+            entityCheck = await readEntities();
+            if (entityCheck.found) break;
           }
-          if (!entityCheck?.found) {
-            throw new OnshapeError('not_supported', `The edit dialog opened and the edge was selected (verified) but "Entities to fillet" is EMPTY after ~16s — the viewport selection did NOT register. Last seen field text: "${entityCheck?.text || '(none)'}". Not committing an empty fillet. Cancel the dialog (Esc) and retry with a fresh screenshot and correct edgeX/edgeY.`, undefined, 'Take a fresh screenshot, confirm the edge is visible, and retry. If the dialog is open, cancel it (Esc) before retrying.');
+          let select: EdgeSelectResult | undefined;
+          if (!entityCheck.found) {
+            // 3b. Empty on open: click INSIDE the list field to activate it, then select
+            // the edge in the 3D viewport (hover-confirm → one click → verified change).
+            const field = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => {
+                const els = [...document.querySelectorAll('.os-param-query-list')];
+                for (const el of els) {
+                  const t = (el.textContent || '').trim();
+                  if (/entities to fillet/i.test(t)) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 5 || r.height < 5) return null;
+                    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+                  }
+                }
+                return null;
+              })()`,
+            );
+            if (!field) {
+              throw new OnshapeError('not_supported', 'The edit dialog opened with "Entities to fillet" empty but the field could not be located — cannot activate the list section.', undefined, 'Take a screenshot and inspect the dialog.');
+            }
+            await shimAny.clickAt(field.x, field.y);
+            await sleep(800);
+            select = await selectEdgeAt(shimAny, edgeX, edgeY, { maxAttempts: 6, searchRadiusPx: 22 });
+            await sleep(400);
+            // 4b. verify the dialog field now lists the edge — never commit empty
+            for (let i = 0; i < 16; i++) {
+              await sleep(1000);
+              entityCheck = await readEntities();
+              if (entityCheck.found) break;
+            }
+            if (!entityCheck.found) {
+              throw new OnshapeError('not_supported', `The edit dialog opened and the edge was selected (verified) but "Entities to fillet" is EMPTY after ~16s — the viewport selection did NOT register. Last seen field text: "${entityCheck.text || '(none)'}". Not committing an empty fillet. Cancel the dialog (Esc) and retry with a fresh screenshot and correct edgeX/edgeY.`, undefined, 'Take a fresh screenshot, confirm the edge is visible, and retry. If the dialog is open, cancel it (Esc) before retrying.');
+            }
           }
 
           // 6. type the radius
@@ -875,8 +887,38 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           if (!okPos || !okPos.x || !okPos.y) {
             throw new OnshapeError('not_supported', 'Could not find the OK button — the fillet edit may not have completed. Cancel any active dialog in the UI before retrying.');
           }
-          await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(2000);
+          await sleep(1000);
+          // Re-query OK right before clicking (layout can drift after typing), then poll
+          // for the dialog to close — a missed OK click must not pass the count/red checks
+          // below against an uncommitted dialog (mirrors create_fillet).
+          const okPos2 = await shimAny.evaluate<{ x: number; y: number } | null>(
+            `(() => {
+              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
+              if (!use) return null;
+              let el = use;
+              while (el && el.tagName !== 'BODY') {
+                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
+                el = el.parentElement;
+              }
+              if (!el || el.tagName === 'BODY') return null;
+              const r = el.getBoundingClientRect();
+              if (r.width < 5) return null;
+              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+            })()`,
+          );
+          await shimAny.clickAt((okPos2 && okPos2.x) ? okPos2.x : okPos.x, (okPos2 && okPos2.y) ? okPos2.y : okPos.y);
+          let dialogClosed = false;
+          for (let i = 0; i < 16; i++) {
+            await sleep(500);
+            const openCount = await shimAny.evaluate<number>(
+              `(() => [...document.querySelectorAll('[role="dialog"], .dialog, .os-panel, .os-dialog, .ns-dialog-panel')].filter(d => d.getBoundingClientRect().width > 50).length)()`,
+            );
+            if (typeof openCount === 'number' && openCount === 0) { dialogClosed = true; break; }
+            if (i === 4 && okPos2) await shimAny.clickAt(okPos2.x, okPos2.y);
+          }
+          if (!dialogClosed) {
+            throw new OnshapeError('not_supported', 'Fillet edit OK click did not close the dialog after ~8s — the radius edit may not have committed. Cancel any active dialog in the UI before retrying.', undefined, 'Inspect the dialog in the UI, then retry.');
+          }
 
           // 8. verify: same feature count, and the edited fillet must NOT be red
           const afterRaw = await shimAny.evaluate<string>(
@@ -903,19 +945,19 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           }
           // the edited fillet must not be red — correctness over partial success
           await assertFeatureNotRed(shimAny, [item.name], 'Edit fillet');
-          return { filletName: item.name, radiusName: radiusField.name, edgeSelect: select, featureCount: after.length };
+          return { filletName: item.name, radiusName: radiusField.name, edgeSelect: select, featureCount: after.length, dialogClosed, retainedExistingEntities: !select, entitiesText: entityCheck.text };
         }, { kind: 'write' });
 
         const shot = await shimAny.captureScreenshot();
         const edgeInfo = applied.edgeSelect?.hoverMeanColor && applied.edgeSelect?.postClickMeanColor
           ? ` — edge clicked at (${applied.edgeSelect.x}, ${applied.edgeSelect.y})`
-          : '';
+          : ' — retained the dialog\'s pre-populated edge (no re-click: re-clicking toggles it off)';
         return {
           content: [
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `fillet EDITED — "${applied.filletName}" — radius ${radius} on ${plane} plane (radius typed into "${applied.radiusName}")${edgeInfo} — tree feature count unchanged (${applied.featureCount}) (screenshot provided).`,
+              text: `fillet EDITED — "${applied.filletName}" — radius ${radius} on ${plane} plane (radius typed into "${applied.radiusName}")${edgeInfo} — dialog closed — tree feature count unchanged (${applied.featureCount}) (screenshot provided).`,
             },
           ],
         };
@@ -4806,6 +4848,20 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           if (!okPos || !okPos.x || !okPos.y) {
             throw new OnshapeError('not_supported', 'Could not find the OK button — the Face Blend flow may not have completed. Cancel any active dialog in the UI before retrying.');
           }
+          await shimAny.clickAt(okPos.x, okPos.y);
+          await sleep(2000);
+          // Assert the dialog closed — the OK commit is real once the dialog closes.
+          let dialogClosed = false;
+          for (let i = 0; i < 16; i++) {
+            await sleep(500);
+            const open = await shimAny.evaluate<number>(
+              `(() => [...document.querySelectorAll('[role="dialog"], .dialog, .os-panel, .os-dialog, .ns-dialog-panel')].filter(d => d.getBoundingClientRect().width > 50).length)()`,
+            );
+            if (typeof open === 'number' && open === 0) { dialogClosed = true; break; }
+          }
+          if (!dialogClosed) {
+            throw new OnshapeError('not_supported', 'Face Blend commit did not complete — the dialog is still open after ~8s post-OK click. Verify the result in the UI.', undefined, 'Inspect the feature tree and the returned screenshot; if the Face Blend dialog needs a different commit control, update the tool.');
+          }
 
           // 7. verify a new feature appeared in the feature tree
           const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
@@ -5103,6 +5159,8 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           if (!okPos || !okPos.x || !okPos.y) {
             throw new OnshapeError('not_supported', 'Could not find the OK button — the Modify Fillet flow may not have completed. Cancel any active dialog in the UI before retrying.');
           }
+          await shimAny.clickAt(okPos.x, okPos.y);
+          await sleep(2000);
 
           // 6. verify the commit actually happened — the dialog must CLOSE (a Modify Fillet row is created at dialog-open
           // time, so tree membership alone proves nothing) AND the fillet must still exist (it was modified, not replaced)

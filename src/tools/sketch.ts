@@ -791,6 +791,256 @@ async function organicClick(shimAny: typeof shim, x: number, y: number): Promise
   await sleep(1000);
 }
 
+/** Shared JS snippet: resolve a Linear Pattern query-list by data-parameter-id
+ *  (walking ancestors — the attribute may sit on a wrapper), falling back to its
+ *  visible label. Returns the .os-param-query-list element or null. */
+const patternQueryListFinder = (paramId: string, labelRe: string) => `
+  const findPatternQueryList = () => {
+    const panel = document.querySelector('.ns-dialog-panel.feature-dialog');
+    if (!panel) return null;
+    const lists = [...panel.querySelectorAll('.os-param-query-list')];
+    const byId = lists.find((el) => {
+      let node = el;
+      for (let i = 0; i < 6 && node; i++) { if (node.getAttribute && node.getAttribute('data-parameter-id') === ${JSON.stringify(paramId)}) return true; node = node.parentElement; }
+      return false;
+    });
+    if (byId) return byId;
+    const re = new RegExp(${JSON.stringify(labelRe)}, 'i');
+    return lists.find((el) => re.test((el.querySelector('.os-param-query-list-header')?.textContent || el.textContent || ''))) || null;
+  };
+`;
+
+/** Click a Linear Pattern query-list to enter picking mode, click the tree row
+ *  resolved by `rowExpr` (JS arrow returning {x,y,name}|null), then verify the
+ *  field populated with a matching entry. `rowExpr` is caller-built JS. */
+async function selectPatternQueryViaTree(
+  shimAny: typeof shim, paramId: string, labelRe: string, fieldLabel: string, expectedName: string, rowExpr: string,
+): Promise<string> {
+  const pos = await shimAny.evaluate<{ x: number; y: number } | null>(
+    `(() => { ${patternQueryListFinder(paramId, labelRe)}
+      const list = findPatternQueryList();
+      if (!list) return null;
+      const header = list.querySelector('.os-param-query-list-header') || list;
+      const r = header.getBoundingClientRect();
+      return r.width > 5 && r.height > 5 ? { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) } : null;
+    })()`,
+  );
+  if (!pos) throw new OnshapeError('not_supported', `Could not find the "${fieldLabel}" query-list in the Linear Pattern dialog.`, undefined, 'Inspect the open dialog and retry.');
+  await shimAny.clickAt(pos.x, pos.y);
+  await sleep(600);
+  const row = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
+    `(() => { const row = (${rowExpr})(); return row && row.x && row.y ? row : null; })()`,
+  );
+  if (!row) throw new OnshapeError('not_supported', `Could not find a tree row for "${expectedName}" (${fieldLabel}).`, undefined, 'Check the feature tree / Parts section and retry with an exact name.');
+  await shimAny.clickAt(row.x, row.y);
+  await sleep(1200);
+  const entries = await shimAny.evaluate<string | null>(
+    `(() => { ${patternQueryListFinder(paramId, labelRe)}
+      const list = findPatternQueryList();
+      if (!list) return null;
+      const items = [...list.querySelectorAll('.os-param-selection-list-entry, .os-param-query-list-entry-text')];
+      return items.map((el) => (el.textContent || '').trim()).filter(Boolean).join(' | ');
+    })()`,
+  );
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '').replace(/plane$/, '');
+  if (!entries || !entries.split('|').some((e) => norm(e.replace(/\s*×\s*$/, '')) === norm(expectedName) || norm(e).includes(norm(expectedName)))) {
+    throw new OnshapeError('not_supported', `Clicked "${row.name}" for ${fieldLabel} but the field did not populate (shows "${entries ?? 'nothing'}").`, undefined, 'Inspect the dialog and retry — the row click may not have registered as a selection.');
+  }
+  return entries;
+}
+
+/** Select a part in the Parts section for the Entities query-list. */
+async function selectPatternPart(shimAny: typeof shim, partName: string): Promise<string> {
+  let wanted = partName.trim();
+  if (!wanted) {
+    wanted = (await shimAny.evaluate<string | null>(
+      `(() => { const rows = [...document.querySelectorAll('div.os-list-item[data-id]')]; let inParts = false; for (const el of rows) { const n = (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim(); if (/^Parts\\b/i.test(n)) inParts = true; else if (inParts && /^Part\\s*\\d+$/i.test(n)) return n; } return rows.find(el => /^Part\\s*\\d+$/i.test((el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim()))?.querySelector('.os-list-item-name')?.textContent?.trim() ?? null; })()`,
+    )) ?? '';
+    if (!wanted) throw new OnshapeError('not_supported', 'No Part row found in the Parts section to pattern — there is no solid part yet.', undefined, 'Extrude a sketch first, then retry.');
+  }
+  const rowExpr = `(() => {
+    const needle = ${JSON.stringify(wanted.toLowerCase())};
+    const rows = [...document.querySelectorAll('div.os-list-item[data-id]')];
+    const nameOf = (el) => (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim();
+    const parts = []; let inParts = false;
+    for (const el of rows) { const n = nameOf(el); if (/^Parts\\b/i.test(n)) { inParts = true; continue; } if (inParts && /^Part\\s*\\d+$/i.test(n)) parts.push({ el, name: n }); }
+    const pool = parts.length ? parts : rows.filter(el => /^Part\\s*\\d+$/i.test(nameOf(el))).map(el => ({ el, name: nameOf(el) }));
+    const pick = pool.find(p => p.name.toLowerCase() === needle) || (needle ? null : pool[0]) || null;
+    if (!pick) return null;
+    const r = pick.el.getBoundingClientRect();
+    return r.width > 5 ? { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: pick.name } : null;
+  })`;
+  return selectPatternQueryViaTree(shimAny, 'entities', 'entities to pattern', 'Entities to pattern', wanted, rowExpr);
+}
+
+/** Map a direction arg to a datum plane: Top/Front/Right, or x→Right, y→Front, z→Top. */
+function resolvePatternDirectionPlane(direction: string): string {
+  const d = direction.trim().toLowerCase().replace(/\s*(plane|axis)?$/, '');
+  if (['top', 'z'].includes(d)) return 'Top';
+  if (['front', 'y'].includes(d)) return 'Front';
+  if (['right', 'x'].includes(d)) return 'Right';
+  throw new OnshapeError('validation', `direction "${direction}" is not a datum plane (Top/Front/Right, or x/y/z).`);
+}
+
+/** Select a datum plane row for the Direction (directionOne) query-list. */
+async function selectPatternDirection(shimAny: typeof shim, direction: string): Promise<string> {
+  const plane = resolvePatternDirectionPlane(direction);
+  const rowExpr = `(() => {
+    const needle = ${JSON.stringify(plane.toLowerCase())};
+    const rows = [...document.querySelectorAll('div.os-list-item[data-id]')];
+    const pick = rows.find(el => (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim().toLowerCase() === needle);
+    if (!pick) return null;
+    const r = pick.getBoundingClientRect();
+    return r.width > 5 ? { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: ${JSON.stringify(plane)} } : null;
+  })`;
+  return selectPatternQueryViaTree(shimAny, 'directionOne', '^direction$', 'Direction', plane, rowExpr);
+}
+
+/** Select the Circular Pattern axis by viewport picking (verified live 2026-12-20 on lane B):
+ *  tree rows for datum planes/Origin do NOT populate the `axis` query-list — focusing the
+ *  field puts the viewport in picking mode, hovering a solid edge highlights it orange,
+ *  and clicking the detected highlight populates the field (e.g. "Edge of Sketch 1"). */
+async function selectPatternAxisViaViewport(shimAny: typeof shim): Promise<string> {
+  const pos = await shimAny.evaluate<{ x: number; y: number } | null>(
+    `(() => { ${patternQueryListFinder('axis', '^axis of pattern$')}
+      const list = findPatternQueryList();
+      if (!list) return null;
+      const header = list.querySelector('.os-param-query-list-header') || list;
+      const r = header.getBoundingClientRect();
+      return r.width > 5 && r.height > 5 ? { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) } : null;
+    })()`,
+  );
+  if (!pos) throw new OnshapeError('not_supported', 'Could not find the "Axis of pattern" query-list in the Circular Pattern dialog.', undefined, 'Inspect the open dialog and retry.');
+  await shimAny.clickAt(pos.x, pos.y);
+  await sleep(800);
+  const dims = await shimAny.evaluate<{ w: number; h: number }>(`(() => ({ w: window.innerWidth, h: window.innerHeight }))()`);
+  if (!dims) throw new OnshapeError('not_supported', 'Could not read viewport dimensions for axis picking.', undefined, 'Retry.');
+  const fractions: Array<[number, number]> = [[0.5, 0.5], [0.58, 0.5], [0.42, 0.5], [0.67, 0.5], [0.5, 0.38], [0.5, 0.62], [0.67, 0.38], [0.42, 0.62]];
+  for (const [fx, fy] of fractions) {
+    const hx = Math.round(dims.w * fx);
+    const hy = Math.round(dims.h * fy);
+    await shimAny.hoverAt(hx, hy);
+    await sleep(900);
+    const shot = await shimAny.captureScreenshot();
+    const det = await detectEdgeHighlight(shot.base64);
+    if (!det.found || det.x === undefined || det.y === undefined) continue;
+    await shimAny.clickAt(det.x, det.y);
+    await sleep(1200);
+    const entries = await shimAny.evaluate<string | null>(
+      `(() => { ${patternQueryListFinder('axis', '^axis of pattern$')}
+        const list = findPatternQueryList();
+        if (!list) return null;
+        return [...list.querySelectorAll('.os-param-selection-list-entry, .os-param-query-list-entry-text')].map((el) => (el.textContent || '').trim()).filter(Boolean).join(' | ');
+      })()`,
+    );
+    if (entries) return entries;
+  }
+  throw new OnshapeError('not_supported', 'Hovered the viewport but no highlighted edge populated the "Axis of pattern" field — no orange edge highlight was detected/clicked.', undefined, 'Inspect the viewport/dialog and retry with a visible solid edge.');
+}
+
+/** Select the Circular Pattern axis: a datum plane / origin axis is first attempted via
+ *  its feature-tree row (data-parameter-id="axis"); any tree failure falls back to
+ *  viewport edge picking, which is the verified path. `axis` "edge" (default) goes
+ *  straight to viewport picking. */
+async function selectPatternAxis(shimAny: typeof shim, axis: string): Promise<string> {
+  const wanted = axis.trim();
+  if (/^(edge|auto|viewport|)$/i.test(wanted)) return selectPatternAxisViaViewport(shimAny);
+  try {
+    const rowExpr = `(() => {
+      const needle = ${JSON.stringify(wanted.toLowerCase())};
+      const rows = [...document.querySelectorAll('div.os-list-item[data-id]')];
+      const pick = rows.find(el => (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim().toLowerCase() === needle);
+      if (!pick) return null;
+      const r = pick.getBoundingClientRect();
+      return r.width > 5 ? { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: pick.querySelector('.os-list-item-name')?.textContent?.trim() || wanted } : null;
+    })`;
+    return await selectPatternQueryViaTree(shimAny, 'axis', '^axis of pattern$', 'Axis of pattern', wanted, rowExpr);
+  } catch {
+    // Tree rows do not populate the axis field in practice — fall back to viewport picking.
+    return selectPatternAxisViaViewport(shimAny);
+  }
+}
+
+/** Revolve axis query-list (data-parameter-id="axis", verified live 2026-12-20 on lane B):
+ *  focus its header, then read its entry texts. */
+async function revolveAxisEntries(shimAny: typeof shim): Promise<string> {
+  return (await shimAny.evaluate<string | null>(
+    `(() => { ${patternQueryListFinder('axis', '^revolve axis$')}
+      const list = findPatternQueryList();
+      if (!list) return null;
+      return [...list.querySelectorAll('.os-param-selection-list-entry, .os-param-query-list-entry-text')]
+        .map((el) => (el.textContent || '').trim()).filter(Boolean).join(' | ');
+    })()`,
+  )) ?? '';
+}
+
+async function focusRevolveAxisField(shimAny: typeof shim): Promise<void> {
+  const pos = await shimAny.evaluate<{ x: number; y: number } | null>(
+    `(() => { ${patternQueryListFinder('axis', '^revolve axis$')}
+      const list = findPatternQueryList();
+      if (!list) return null;
+      const header = list.querySelector('.os-param-query-list-header') || list;
+      const r = header.getBoundingClientRect();
+      return r.width > 5 && r.height > 5 ? { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) } : null;
+    })()`,
+  );
+  if (!pos) throw new OnshapeError('not_supported', 'Could not find the "Revolve axis" query-list in the Revolve dialog.', undefined, 'Inspect the open dialog and retry.');
+  await shimAny.clickAt(pos.x, pos.y);
+  await sleep(800);
+}
+
+/** Try tree rows (datum planes / sketch / origin) for the Revolve axis, in order,
+ *  verifying the axis query-list populates after each. Live probing showed tree
+ *  rows usually do NOT populate it (same as Circular Pattern), so callers fall
+ *  back to viewport picking; this is attempted first per the query-list-first
+ *  preference. Returns the populated entries, or '' if no candidate worked. */
+async function selectRevolveAxisViaTree(shimAny: typeof shim, candidates: string[]): Promise<string> {
+  for (const wanted of candidates) {
+    const needle = wanted.trim();
+    if (!needle) continue;
+    await focusRevolveAxisField(shimAny);
+    const row = await shimAny.evaluate<{ x: number; y: number } | null>(
+      `(() => {
+        const needle = ${JSON.stringify(needle.toLowerCase())};
+        const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(
+          (el) => (el.querySelector('.os-list-item-name')?.textContent || '').trim().toLowerCase() === needle);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return r.width > 5 ? { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) } : null;
+      })()`,
+    );
+    if (!row) continue;
+    await shimAny.clickAt(row.x, row.y);
+    await sleep(1200);
+    const entries = await revolveAxisEntries(shimAny);
+    if (entries) return entries;
+  }
+  return '';
+}
+
+/** Viewport fallback: focus the axis query-list, hover the viewport until an
+ *  edge highlights warm/orange (detectEdgeHighlight), click it, verify the
+ *  axis query-list populated. A static screenshot finds nothing — the highlight
+ *  only appears on hover (verified live 2026-12-20 on lane B). */
+async function selectRevolveAxisViaViewport(shimAny: typeof shim): Promise<string> {
+  await focusRevolveAxisField(shimAny);
+  const dims = await shimAny.evaluate<{ w: number; h: number }>(`(() => ({ w: window.innerWidth, h: window.innerHeight }))()`);
+  if (!dims) throw new OnshapeError('not_supported', 'Could not read viewport dimensions for revolve axis picking.', undefined, 'Retry.');
+  const fractions: Array<[number, number]> = [[0.5, 0.5], [0.58, 0.5], [0.42, 0.5], [0.67, 0.5], [0.5, 0.38], [0.5, 0.62], [0.67, 0.38], [0.42, 0.62]];
+  for (const [fx, fy] of fractions) {
+    await shimAny.hoverAt(Math.round(dims.w * fx), Math.round(dims.h * fy));
+    await sleep(900);
+    const shot = await shimAny.captureScreenshot();
+    const det = await detectEdgeHighlight(shot.base64);
+    if (!det.found || det.x === undefined || det.y === undefined) continue;
+    await shimAny.clickAt(det.x, det.y);
+    await sleep(1200);
+    const entries = await revolveAxisEntries(shimAny);
+    if (entries) return entries;
+  }
+  throw new OnshapeError('not_supported', 'Hovered the viewport but no highlighted edge populated the "Revolve axis" field — no warm/orange edge highlight was detected/clicked.', undefined, 'Inspect the viewport/dialog and retry with a visible sketch edge.');
+}
+
 export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): ToolSpec[] {
   return [
     {
@@ -860,7 +1110,8 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       description:
         'Draw a rectangle sketch on a datum plane (any datum plane (Top, Front, Right, custom datum planes)). ' +
         'Coordinates are viewport screen-pixel positions relative to the CURRENT camera. Use take_screenshot first to verify the view, zoom and pan. ' +
-        'Flow: Sketch toolbar button → dialog → plane tree-row click → Corner rectangle tool (live toolbar button) → drag → OK. Commits the sketch (side effect on the current Part Studio).',
+        'Flow: Sketch toolbar button → dialog → plane tree-row click → Corner rectangle tool (live toolbar button) → two clicks (first corner, then opposite corner) → OK. Commits the sketch (side effect on the current Part Studio). ' +
+        'Corner rectangle is entered as two discrete clicks, not a drag: a drag whose press has no prior hover/move can anchor the first corner at the last hovered spot (the toolbar), committing a degenerate/open profile that extrudes red (reproduced live: Sketch 2 extruded OK, Sketch 3 via the same drag path went red).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -896,8 +1147,11 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           // 3. activate corner-rectangle tool (live toolbar button)
           await clickSketchTool(shimAny, /corner rectangle/i);
 
-          // 4. drag the rectangle
-          await shimAny.dragMouse(sx, sy, ex, ey);
+          // 4. two-click corner entry: first corner, then the opposite corner
+          //    (not dragMouse — see the description above for the red-extrude repro).
+          await shimAny.clickAt(sx, sy);
+          await sleep(600);
+          await shimAny.clickAt(ex, ey);
           await sleep(1000);
 
           // 6. click the OK button to commit the sketch
@@ -2227,10 +2481,10 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       name: 'create_linear_pattern',
       description:
         'Linear-pattern an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with get_features/take_screenshot first). ' +
-        'Flow: click the sketch in the feature tree → click the Linear Pattern control (resolved empirically from the live DOM — never guessed) → enter the instance count and spacing (numeric fields, typed via CDP insertText) → commit OK → verify the feature tree shows a new feature → screenshot. ' +
-        'KNOWN LIMITATION: the "Entities to pattern" and "Direction" selections require UI clicks (no CDP typing path) — the tool types count/spacing but does NOT drive those two fields. Before pressing OK the tool verifies the dialog is in a committable state (no unconfigured Entities/Direction selection and no empty required numeric field) and reports BEFORE clicking OK if it is not — no OK click, the dialog is left untouched. The "Part pattern" dropdown is left as-is. ' +
-        'Approximate viewport-pixel caveats: the tree click, the Linear Pattern control and the numeric fields are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the linear pattern flow does not re-create the sketch. ' +
-        'Best-effort: if any step cannot be verified (no Linear Pattern control, no count/spacing fields, no OK button, no new feature in the tree), the tool reports not_supported and does NOT commit. Side effect on the current Part Studio on success.',
+        'Flow: click the sketch in the feature tree → click the Linear Pattern control (resolved empirically from the live DOM — never guessed) → select a part in the Entities to pattern query-list (data-parameter-id="entities", via the Parts section tree row) → select a datum plane in the Direction query-list (data-parameter-id="directionOne") → enter the instance count and spacing (numeric fields, typed via CDP insertText) → gate-check (both query-lists populated, OK enabled, numerics non-empty) → commit OK → verify the feature tree shows a new feature → screenshot. ' +
+        'This is a PART pattern: the Entities field takes a solid part (e.g. "Part 1"), not the sketch. On any gate/selection failure the dialog is cancelled (red X) so no phantom feature remains. ' +
+        'Approximate viewport-pixel caveats: the tree clicks, the Linear Pattern control and the numeric fields are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the linear pattern flow does not re-create the sketch. ' +
+        'Best-effort: if any step cannot be verified (no Linear Pattern control, no part/direction row, no count/spacing fields, no OK button, no new feature in the tree), the tool reports not_supported and does NOT commit. Side effect on the current Part Studio on success.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2246,7 +2500,11 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           spacing: { type: 'number', description: 'Spacing between instances to enter (must be > 0; e.g. 15).' },
           direction: {
             type: 'string',
-            description: 'Optional direction label to record in the result (e.g. "x", "y", "z"). The app manages the actual pattern direction — best-effort, reported only.',
+            description: 'Direction for the Direction query-list: a datum plane ("Top", "Front", "Right") or axis ("x"→Right, "y"→Front, "z"→Top). Default "Top". The plane row is clicked in the feature tree and the field must populate.',
+          },
+          part: {
+            type: 'string',
+            description: 'Part to pattern in the Entities to pattern query-list (e.g. "Part 1"). Default: the first Part row in the Parts section.',
           },
         },
         required: ['plane', 'sketchName', 'instances', 'spacing'],
@@ -2259,7 +2517,8 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           throw new OnshapeError('validation', `instances must be an integer >= 2, got ${instances}`);
         }
         const spacing = asNumber(args.spacing, 'spacing', { positive: true });
-        const direction = args.direction !== undefined ? asString(args.direction, 'direction') : undefined;
+        const direction = args.direction !== undefined ? asString(args.direction, 'direction') : 'Top';
+        const part = args.part !== undefined ? asString(args.part, 'part') : '';
 
         const sketchNameEscaped = sketchName.replace(/'/g, '');
 
@@ -2313,6 +2572,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
         `;
 
         const applied = await schedule(async () => {
+          try {
           // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
           const beforeRaw = await shimAny.evaluate<string>(
             `(() => {
@@ -2368,6 +2628,13 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           }
           await shimAny.clickAt(pattern.x, pattern.y);
           await sleep(1200);
+
+          // 3b. part pattern: select the part (Entities, data-parameter-id="entities")
+          // then the datum plane (Direction, data-parameter-id="directionOne").
+          // Each helper focuses the query-list, clicks the tree row, and verifies
+          // the field populated. A failure throws -> outer catch cancels the dialog.
+          const selectedPart = await selectPatternPart(shimAny, part);
+          const selectedDirection = await selectPatternDirection(shimAny, direction);
 
           // 4. find the count and spacing numeric fields (never type into an arbitrary field)
           const fields = await shimAny.evaluate<{ count: { tag: string; name: string } | null; spacing: { tag: string; name: string } | null }>(
@@ -2434,71 +2701,34 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           await shimAny.insertText(spacingStr);
           await sleep(200);
 
-          // 4b. pre-commit gate — before pressing OK, verify the dialog is in a state the commit can actually succeed from.
-          // The "Entities to pattern" / "Direction" controls require UI clicks the tool cannot drive via CDP — if any required selection is still unconfigured (or a required numeric field is empty), stop NOW instead of clicking OK and leaving the dialog stuck.
-          const gate = await shimAny.evaluate<{ emptyRequired: string[]; emptyFields: string[] }>(
+          // 4b. pre-commit gate — both query-lists must show entries, OK must be
+          // enabled, and both numeric fields non-empty. Any failure throws and the
+          // outer catch cancels the dialog (red X) — no phantom feature.
+          const gate = await shimAny.evaluate<{ entities: string; direction: string; okDisabled: boolean; countValue: string; spacingValue: string } | null>(
             `(() => {
-              const emptyRequired = [];
-              const emptyFields = [];
               const panel = document.querySelector('.ns-dialog-panel.feature-dialog');
-              const fieldScope = panel || document.body;
-
-              // (1) required selection controls — visible and NOT auto-filled (checked inside the dialog only).
-              if (panel) {
-                const selNodes = [...panel.querySelectorAll('input, select, textarea, [role="combobox"], [role="button"], .os-param-selection-list-entry, .os-dialog-field, .os-param-query-list, .os-param-query-list-header, LABEL.os-param-query-list-label')];
-                const seen = new Set();
-                for (const el of selNodes) {
-                  const r = el.getBoundingClientRect();
-                  if (r.width < 5 || r.height < 5) continue;
-                  const own = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim();
-                  let node = el;
-                  let labelText = '';
-                  for (let i = 0; i < 4 && node; i++) {
-                    const t = (node.textContent || '').replace(/\\s+/g, ' ').trim();
-                    if (/entities|direction|axis|center/i.test((own ? own + ' ' : '') + t)) { labelText = t; break; }
-                    node = node.parentElement;
-                  }
-                  if (!labelText) continue;
-                  const tag = el.tagName;
-                  let filled = false;
-                  if (tag === 'INPUT' || tag === 'TEXTAREA') {
-                    filled = String(el.value || '').trim().length > 0;
-                  } else if (tag === 'SELECT') {
-                    const sel = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
-                    filled = !!(sel && String(sel.value || sel.textContent || '').trim().length > 0);
-                  } else {
-                    const isQueryList = el.classList && (el.classList.contains('os-param-query-list') || el.classList.contains('os-param-query-list-header') || (el.tagName === 'LABEL' && el.classList.contains('os-param-query-list-label')));
-                    const fillEl = isQueryList ? (el.closest('.os-param-query-list') || el) : el;
-                    const t = (fillEl.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                    filled = t.length > 0 && !/^(entities?( to pattern)?|axis of pattern|direction|axis|center point|center)$/.test(t) && !/^(select|choose|none|pick|empty|n\\/a|tbd)/.test(t) && !/^(—|-)$/.test(t);
-                  }
-                  if (!filled && !seen.has(labelText.slice(0, 80))) {
-                    seen.add(labelText.slice(0, 80));
-                    emptyRequired.push(labelText.slice(0, 80));
-                  }
-                }
-              }
-
-              // (2) required numeric fields must hold the values typed above.
+              if (!panel) return null;
+              ${patternQueryListFinder('entities', 'entities to pattern')}
+              const entriesOf = (list) => list ? [...list.querySelectorAll('.os-param-selection-list-entry, .os-param-query-list-entry-text')].map((el) => (el.textContent || '').trim()).filter(Boolean).join(' | ') : '';
+              const entities = entriesOf(findPatternQueryList());
+              ${patternQueryListFinder('directionOne', '^direction$').replace('findPatternQueryList', 'findDirectionList')}
+              const direction = entriesOf(findDirectionList());
+              const okBtn = panel.querySelector('.ns-dialog-button-ok');
+              const okDisabled = !okBtn || okBtn.classList.contains('disabled') || okBtn.hasAttribute('disabled');
               ${pickNumericFieldDef}
-              const countEl = pickNumericField(${JSON.stringify(countRe)}, fieldScope);
-              const spacingEl = pickNumericField(${JSON.stringify(spacingRe)}, fieldScope);
-              if (!countEl || String(countEl.value || '').trim() === '') emptyFields.push('instance count');
-              if (!spacingEl || String(spacingEl.value || '').trim() === '') emptyFields.push('spacing');
-
-              return { emptyRequired, emptyFields };
+              const countEl = pickNumericField(${JSON.stringify('instance count|count|instances|quantity|number of|how many')}, panel);
+              const spacingEl = pickNumericField(${JSON.stringify('spacing|distance|offset|step|gap|pitch')}, panel);
+              return { entities, direction, okDisabled, countValue: countEl ? String(countEl.value || '').trim() : '', spacingValue: spacingEl ? String(spacingEl.value || '').trim() : '' };
             })()`,
           );
-          if (!gate) {
-            throw new OnshapeError('not_supported', 'Could not inspect the linear pattern dialog before pressing OK — not committing without verifying the dialog state. Not leaving the dialog stuck.', undefined, 'Inspect the open linear pattern dialog (or take a screenshot), then retry.');
-          }
-          if (gate.emptyRequired.length > 0 || gate.emptyFields.length > 0) {
-            const parts = [
-              ...gate.emptyRequired.map((l) => `unconfigured required selection "${l}"`),
-              ...gate.emptyFields.map((f) => `empty required field: ${f}`),
-            ];
-            throw new OnshapeError('not_supported', `Linear pattern cannot be committed — ${parts.join('; ')}. The "Entities to pattern"/"Direction" controls require UI clicks the tool cannot drive via CDP — not clicking OK (the dialog would stay stuck open).`, undefined, 'Select the entities/direction manually in the UI (or dismiss the dialog) and retry, or update the tool with a verified interaction path for those controls.');
-          }
+          if (!gate) throw new OnshapeError('not_supported', 'Could not inspect the linear pattern dialog before pressing OK — cancelling, not committing without verifying.', undefined, 'Inspect the open linear pattern dialog, then retry.');
+          const gateProblems: string[] = [];
+          if (!gate.entities) gateProblems.push('Entities to pattern is empty');
+          if (!gate.direction) gateProblems.push('Direction is empty');
+          if (!gate.countValue) gateProblems.push('instance count is empty');
+          if (!gate.spacingValue) gateProblems.push('distance/spacing is empty');
+          if (gate.okDisabled) gateProblems.push('OK is disabled');
+          if (gateProblems.length) throw new OnshapeError('not_supported', `Linear pattern cannot be committed — ${gateProblems.join('; ')} (entities="${gate.entities}", direction="${gate.direction}"). Cancelling the dialog.`, undefined, 'Inspect the dialog state and retry.');
 
           // 5. commit OK
           let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
@@ -2564,7 +2794,11 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           }
 
           await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'feature commit');
-          return { newFeatures, patternLabel: pattern.label, countField: fields.count!.name, spacingField: spacingFocus.name };
+          return { newFeatures, patternLabel: pattern.label, countField: fields.count!.name, spacingField: spacingFocus.name, selectedPart, selectedDirection };
+          } catch (e) {
+            await closeDialogIfOpen(shimAny).catch(() => {});
+            throw e;
+          }
         }, { kind: 'write' });
 
         const shot = await shimAny.captureScreenshot();
@@ -2573,7 +2807,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `linear pattern: ${sketchName} — instances ${instances} × spacing ${spacing}${direction ? ` (direction: ${direction})` : ''} on ${plane} plane (via Linear Pattern control "${applied.patternLabel}", count typed via CDP${applied.countField ? ` into "${applied.countField}"` : ''}, spacing typed via CDP${applied.spacingField ? ` into "${applied.spacingField}"` : ''}) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (screenshot provided).`,
+              text: `linear pattern: ${sketchName} — instances ${instances} × spacing ${spacing} on ${plane} plane, part "${applied.selectedPart}" via Direction "${applied.selectedDirection}" (via Linear Pattern control "${applied.patternLabel}", count typed via CDP${applied.countField ? ` into "${applied.countField}"` : ''}, spacing typed via CDP${applied.spacingField ? ` into "${applied.spacingField}"` : ''}) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (screenshot provided).`,
             },
           ],
         };
@@ -2583,10 +2817,10 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       name: 'create_circular_pattern',
       description:
         'Circular-pattern an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with get_features/take_screenshot first). ' +
-        'Flow: click the sketch in the feature tree → click the Circular Pattern control (resolved empirically from the live DOM — never guessed; the circular option lives behind the icon-only dropdown arrow of the Linear pattern toolbar split control) → enter the instance count and total angle (numeric fields, typed via CDP key events) → commit OK → verify the feature tree shows a new feature → screenshot. ' +
-        'Best-effort parametrization: the tool enters the instance count and the total angle (degrees) only. The pattern center point and axis/direction are managed by the app — they are NOT auto-configured (the app may default the center to the sketch origin or require a manual center/axis selection first) — and the direction label is recorded in the result text only, never applied. Before pressing OK the tool verifies the dialog is in a committable state (no unconfigured Entities/center/axis-direction selection and no empty required numeric field) and reports BEFORE clicking OK if it is not — no OK click, the dialog is left untouched. ' +
-        'Approximate viewport-pixel caveats: the tree click, the Circular Pattern control and the numeric fields are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the circular pattern flow does not re-create the sketch. ' +
-        'Best-effort: if any step cannot be verified (no Circular Pattern control, no count/angle fields, no OK button, no new feature in the tree), the tool reports not_supported and does NOT commit. Side effect on the current Part Studio on success.',
+        'Flow: click the sketch in the feature tree → click the Circular Pattern control (resolved empirically from the live DOM — never guessed; the circular option lives behind the icon-only dropdown arrow of the Linear pattern toolbar split control) → select a part in the Entities to pattern query-list (data-parameter-id="entities", via the Parts section tree row) → select the axis in the Axis of pattern query-list (data-parameter-id="axis": a datum plane / origin axis is attempted via its feature-tree row, falling back to viewport edge picking — hover-highlight detection + click, verified live; tree rows alone do not populate this field) → enter the instance count and total angle (numeric fields, typed via CDP insertText) → gate-check (both query-lists populated, OK enabled, numerics non-empty) → commit OK → verify the feature tree shows a new feature → screenshot. ' +
+        'This is a PART pattern: the Entities field takes a solid part (e.g. "Part 1"), not the sketch. On any gate/selection failure the dialog is cancelled (red X) so no phantom feature remains. ' +
+        'Approximate viewport-pixel caveats: the tree clicks, the Circular Pattern control, the axis hover/click and the numeric fields are all resolved from live DOM / pixel detection at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the circular pattern flow does not re-create the sketch. ' +
+        'Best-effort: if any step cannot be verified (no Circular Pattern control, no part row, no axis highlight, no count/angle fields, no OK button, no new feature in the tree), the tool reports not_supported and does NOT commit. Side effect on the current Part Studio on success.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2600,9 +2834,13 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           },
           instances: { type: 'number', description: 'Number of instances to pattern (must be an integer >= 2; e.g. 6).' },
           angle: { type: 'number', description: 'Total angle in degrees to sweep the pattern over (must be > 0; e.g. 360 for a full revolution, 90 for a quarter).' },
-          direction: {
+          axis: {
             type: 'string',
-            description: 'Optional direction label to record in the result (e.g. "ccw", "cw"). The app manages the actual pattern direction — best-effort, reported only.',
+            description: 'Axis for the Axis of pattern query-list: a datum plane ("Top", "Front", "Right") or origin axis ("x", "y", "z") is attempted via its feature-tree row first; "edge" (default) picks a highlighted viewport edge. Tree failures fall back to viewport edge picking.',
+          },
+          part: {
+            type: 'string',
+            description: 'Part to pattern in the Entities to pattern query-list (e.g. "Part 1"). Default: the first Part row in the Parts section.',
           },
         },
         required: ['plane', 'sketchName', 'instances', 'angle'],
@@ -2615,7 +2853,8 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           throw new OnshapeError('validation', `instances must be an integer >= 2, got ${instances}`);
         }
         const angle = asNumber(args.angle, 'angle', { positive: true });
-        const direction = args.direction !== undefined ? asString(args.direction, 'direction') : undefined;
+        const axis = args.axis !== undefined ? asString(args.axis, 'axis') : 'edge';
+        const part = args.part !== undefined ? asString(args.part, 'part') : '';
 
         const sketchNameEscaped = sketchName.replace(/'/g, '');
 
@@ -2630,6 +2869,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
         }
 
         const applied = await schedule(async () => {
+          try {
           // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
           const beforeRaw = await shimAny.evaluate<string>(
             `(() => {
@@ -2754,6 +2994,12 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             await sleep(1200);
           }
 
+          // 3b. part pattern: select the part (Entities, data-parameter-id="entities")
+          // then the axis (data-parameter-id="axis"). Each helper verifies the field
+          // populated. A failure throws -> outer catch cancels the dialog.
+          const selectedPart = await selectPatternPart(shimAny, part);
+          const selectedAxis = await selectPatternAxis(shimAny, axis);
+
           // 0b. label-resolver for the count/angle fields — a NEAR label container that holds exactly
           // one numeric input, with an attribute hay-match as the final fallback, resolved independently
           // per field. Does not type into an arbitrary field. Mirrors the linear
@@ -2859,71 +3105,34 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           await shimAny.insertText(angleStr);
           await sleep(200);
 
-          // 4b. pre-commit gate — before pressing OK, verify the dialog is in a state the commit can actually succeed from.
-          // The "Entities to pattern" / center / axis-direction controls require UI clicks the tool cannot drive via CDP — if any required selection is still unconfigured (or a required numeric field is empty), stop NOW instead of clicking OK and leaving the dialog stuck.
-          const gate = await shimAny.evaluate<{ emptyRequired: string[]; emptyFields: string[] }>(
+          // 4b. pre-commit gate — both query-lists must show entries, OK must be
+          // enabled, and both numeric fields non-empty. Any failure throws and the
+          // outer catch cancels the dialog (red X) — no phantom feature.
+          const gate = await shimAny.evaluate<{ entities: string; axis: string; okDisabled: boolean; countValue: string; angleValue: string } | null>(
             `(() => {
-              const emptyRequired = [];
-              const emptyFields = [];
               const panel = document.querySelector('.ns-dialog-panel.feature-dialog');
-              const fieldScope = panel || document.body;
-
-              // (1) required selection controls — visible and NOT auto-filled (checked inside the dialog only).
-              if (panel) {
-                const selNodes = [...panel.querySelectorAll('input, select, textarea, [role="combobox"], [role="button"], .os-param-selection-list-entry, .os-dialog-field, .os-param-query-list, .os-param-query-list-header, LABEL.os-param-query-list-label')];
-                const seen = new Set();
-                for (const el of selNodes) {
-                  const r = el.getBoundingClientRect();
-                  if (r.width < 5 || r.height < 5) continue;
-                  const own = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim();
-                  let node = el;
-                  let labelText = '';
-                  for (let i = 0; i < 4 && node; i++) {
-                    const t = (node.textContent || '').replace(/\\s+/g, ' ').trim();
-                    if (/entities|direction|axis|center/i.test((own ? own + ' ' : '') + t)) { labelText = t; break; }
-                    node = node.parentElement;
-                  }
-                  if (!labelText) continue;
-                  const tag = el.tagName;
-                  let filled = false;
-                  if (tag === 'INPUT' || tag === 'TEXTAREA') {
-                    filled = String(el.value || '').trim().length > 0;
-                  } else if (tag === 'SELECT') {
-                    const sel = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
-                    filled = !!(sel && String(sel.value || sel.textContent || '').trim().length > 0);
-                  } else {
-                    const isQueryList = el.classList && (el.classList.contains('os-param-query-list') || el.classList.contains('os-param-query-list-header') || (el.tagName === 'LABEL' && el.classList.contains('os-param-query-list-label')));
-                    const fillEl = isQueryList ? (el.closest('.os-param-query-list') || el) : el;
-                    const t = (fillEl.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                    filled = t.length > 0 && !/^(entities?( to pattern)?|axis of pattern|direction|axis|center|center point)$/.test(t) && !/^(select|choose|none|pick|empty|n\\/a|tbd)/.test(t) && !/^(—|-)$/.test(t);
-                  }
-                  if (!filled && !seen.has(labelText.slice(0, 80))) {
-                    seen.add(labelText.slice(0, 80));
-                    emptyRequired.push(labelText.slice(0, 80));
-                  }
-                }
-              }
-
-              // (2) required numeric fields must hold the values typed above.
+              if (!panel) return null;
+              ${patternQueryListFinder('entities', 'entities to pattern')}
+              const entriesOf = (list) => list ? [...list.querySelectorAll('.os-param-selection-list-entry, .os-param-query-list-entry-text')].map((el) => (el.textContent || '').trim()).filter(Boolean).join(' | ') : '';
+              const entities = entriesOf(findPatternQueryList());
+              ${patternQueryListFinder('axis', '^axis of pattern$').replace('findPatternQueryList', 'findAxisList')}
+              const axis = entriesOf(findAxisList());
+              const okBtn = panel.querySelector('.ns-dialog-button-ok');
+              const okDisabled = !okBtn || okBtn.classList.contains('disabled') || okBtn.hasAttribute('disabled');
               ${pickNumericFieldDef}
-              const countEl = pickNumericField(${JSON.stringify(countRe)}, fieldScope);
-              const angleEl = pickNumericField(${JSON.stringify(angleRe)}, fieldScope);
-              if (!countEl || String(countEl.value || '').trim() === '') emptyFields.push('instance count');
-              if (!angleEl || String(angleEl.value || '').trim() === '') emptyFields.push('total angle');
-
-              return { emptyRequired, emptyFields };
+              const countEl = pickNumericField(${JSON.stringify(countRe)}, panel);
+              const angleEl = pickNumericField(${JSON.stringify(angleRe)}, panel);
+              return { entities, axis, okDisabled, countValue: countEl ? String(countEl.value || '').trim() : '', angleValue: angleEl ? String(angleEl.value || '').trim() : '' };
             })()`,
           );
-          if (!gate) {
-            throw new OnshapeError('not_supported', 'Could not inspect the circular pattern dialog before pressing OK — not committing without verifying the dialog state. Not leaving the dialog stuck.', undefined, 'Inspect the open circular pattern dialog (or take a screenshot), then retry.');
-          }
-          if (gate.emptyRequired.length > 0 || gate.emptyFields.length > 0) {
-            const parts = [
-              ...gate.emptyRequired.map((l) => `unconfigured required selection "${l}"`),
-              ...gate.emptyFields.map((f) => `empty required field: ${f}`),
-            ];
-            throw new OnshapeError('not_supported', `Circular pattern cannot be committed — ${parts.join('; ')}. The "Entities to pattern"/center/axis-direction controls require UI clicks the tool cannot drive via CDP — not clicking OK (the dialog would stay stuck open).`, undefined, 'Select the entities/center/axis manually in the UI (or dismiss the dialog) and retry, or update the tool with a verified interaction path for those controls.');
-          }
+          if (!gate) throw new OnshapeError('not_supported', 'Could not inspect the circular pattern dialog before pressing OK — cancelling, not committing without verifying.', undefined, 'Inspect the open circular pattern dialog, then retry.');
+          const gateProblems: string[] = [];
+          if (!gate.entities) gateProblems.push('Entities to pattern is empty');
+          if (!gate.axis) gateProblems.push('Axis of pattern is empty');
+          if (!gate.countValue) gateProblems.push('instance count is empty');
+          if (!gate.angleValue) gateProblems.push('total angle is empty');
+          if (gate.okDisabled) gateProblems.push('OK is disabled');
+          if (gateProblems.length) throw new OnshapeError('not_supported', `Circular pattern cannot be committed — ${gateProblems.join('; ')} (entities="${gate.entities}", axis="${gate.axis}"). Cancelling the dialog.`, undefined, 'Inspect the dialog state and retry.');
 
           // 5. commit OK
           let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
@@ -2989,7 +3198,11 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           }
 
           await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'feature commit');
-          return { newFeatures, patternLabel: pattern.label, countField: fields.count!.name, angleField: angleFocus.name };
+          return { newFeatures, patternLabel: pattern.label, countField: fields.count!.name, angleField: angleFocus.name, selectedPart, selectedAxis };
+          } catch (e) {
+            await closeDialogIfOpen(shimAny).catch(() => {});
+            throw e;
+          }
         }, { kind: 'write' });
 
         const shot = await shimAny.captureScreenshot();
@@ -2998,7 +3211,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `circular pattern: ${sketchName} — instances ${instances} x total angle ${angle} deg${direction ? ` (direction: ${direction})` : ''} on ${plane} plane (via Circular Pattern control "${applied.patternLabel}", count typed via CDP${applied.countField ? ` into "${applied.countField}"` : ''}, angle typed via CDP${applied.angleField ? ` into "${applied.angleField}"` : ''}) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (screenshot provided).`,
+              text: `circular pattern: ${sketchName} — instances ${instances} x total angle ${angle} deg on ${plane} plane, part "${applied.selectedPart}" via Axis "${applied.selectedAxis}" (via Circular Pattern control "${applied.patternLabel}", count typed via CDP${applied.countField ? ` into "${applied.countField}"` : ''}, angle typed via CDP${applied.angleField ? ` into "${applied.angleField}"` : ''}) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (screenshot provided).`,
             },
           ],
         };
@@ -3008,7 +3221,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
       name: 'create_revolve',
       description:
         'Revolve an EXISTING, already-committed sketch in the current Part Studio via CDP (does not create a new sketch and does not draw anything — the sketch must already be committed; verify it with get_features/take_screenshot first). ' +
-        'Flow (verified live 2026-12-11 — the Onshape docs require the sketch OPEN so closed regions auto-select, an explicit axis selection, and a commit of a clean tree): double-click the sketch in the feature tree (opens the sketch → Onshape auto-selects the closed regions) → click the Revolve control → verify the "Faces and sketch regions to revolve" field lists the sketch → find the sketch outline in the viewport (pixel-detect) → click the "Revolve axis" field → click the sketch outline in the viewport (selects a linear edge as the axis) → verify the axis field lists an axis → (partial angles only) uncheck Full revolve and type the angle → commit OK → verify the dialog closed AND a new feature appears in the tree and is not red → screenshot. ' +
+        'Flow (verified live 2026-12-20 on lane B — a static screenshot has no warm highlight, so detectEdgeHighlight on a still frame always misses): double-click the sketch in the feature tree (opens the sketch → Onshape auto-selects the closed regions) → click the Revolve control → verify the "Faces and sketch regions to revolve" field lists the sketch → focus the "Revolve axis" query-list (data-parameter-id="axis") and try feature-tree rows (explicit axis, then the plane, then the sketch, then Origin), verifying the query-list populates → fall back to hovering the viewport until an edge highlights warm/orange and clicking the detected highlight → verify the axis field lists an axis → (partial angles only) uncheck Full revolve and type the angle → commit OK → verify the dialog closed AND a new feature appears in the tree and is not red → screenshot. ' +
         'Approximate viewport-pixel caveats: the double-click, the sketch outline and the click target are resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The plane is only used for confirmation text — the revolve flow does not re-create the sketch. ' +
         'Best-effort: if any step cannot be verified (no sketch, no Revolve control, empty entities field, no sketch outline, no axis field, no OK button, no new feature, red feature), the tool reports not_supported BEFORE committing and does NOT create a partial/red feature. Side effect on the current Part Studio on success.',
       inputSchema: {
@@ -3022,10 +3235,10 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             type: 'string',
             description: 'Name of the already-committed sketch in the feature tree (e.g. "Sketch1").',
           },
-          angle: { type: 'number', description: 'Revolve angle in degrees to sweep (must be > 0; e.g. 90, 180, 360).' },
+          angle: { type: 'number', description: 'Revolve angle in degrees to sweep (0 < angle <= 360; 360 = full revolve via the Full revolve checkbox, < 360 = partial revolve; > 360 is rejected as a validation error rather than silently committing a full revolve).' },
           axis: {
             type: 'string',
-            description: 'Optional label for the result text (e.g. "x", "y", "z") — recorded only, never applied: the axis is selected by clicking the sketch outline in the viewport (a linear edge), which is verified via the dialog axis field after the click.',
+            description: 'Optional axis name to try first in the feature tree (e.g. "Top", "Front", "Right", "Sketch 1", "Origin") — the Revolve axis query-list is focused and that tree row is clicked and verified; on failure the flow falls back to the plane, sketch, Origin, then hover-based viewport edge picking.',
           },
         },
         required: ['plane', 'sketchName', 'angle'],
@@ -3034,6 +3247,9 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
         const plane = asString(args.plane ?? 'top', 'plane');
         const sketchName = asString(args.sketchName, 'sketchName');
         const angle = asNumber(args.angle, 'angle', { positive: true });
+        if (angle > 360) {
+          throw new OnshapeError('validation', `angle must be <= 360, got ${angle} — angles > 360 would silently commit a full revolve and ignore the requested angle. Use 360 for a full revolve or a smaller angle for a partial revolve.`);
+        }
         const axis = args.axis !== undefined ? asString(args.axis, 'axis') : undefined;
 
         const sketchNameEscaped = sketchName.replace(/'/g, '');
@@ -3120,57 +3336,19 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             throw new OnshapeError('not_supported', `Revolve dialog opened but the entities field did not list the sketch ("${entitiesField?.text ?? 'missing'}") — the regions were not auto-selected. Not committing an empty revolve. `, undefined, 'Take a screenshot to verify the revolve dialog, then retry. If the sketch is not open, the regions will not auto-select.');
           }
 
-          // 3c. find the sketch outline in the viewport (pixel-detect) — the sketch is open and highlighted orange, so detectEdgeHighlight reliably finds it
-          const preShot = await shimAny.captureScreenshot();
-          const outline = await detectEdgeHighlight(preShot.base64);
-          if (!outline || !outline.found || outline.x === undefined || outline.y === undefined) {
+          // 3c. select the axis: query-list/tree first (datum plane / sketch /
+          // origin rows, verified against the axis query-list), then fall back
+          // to hover-based viewport picking. A static screenshot has no warm
+          // highlight, so pixel-detect on a still frame cannot select the axis.
+          const axisCandidates: string[] = [];
+          if (axis && !/^(edge|auto|viewport|)$/i.test(axis)) axisCandidates.push(axis);
+          if (/^(top|front|right)$/i.test(plane)) axisCandidates.push(plane);
+          axisCandidates.push(sketchName, 'Origin');
+          const viaTree = await selectRevolveAxisViaTree(shimAny, axisCandidates).catch(() => '');
+          const selectedAxis = viaTree || await selectRevolveAxisViaViewport(shimAny);
+          if (!selectedAxis) {
             await closeDialogIfOpen(shimAny);
-            throw new OnshapeError('not_supported', 'Could not locate the sketch outline in the viewport (no warm/orange strip found) — cannot select the axis. Not committing.', undefined, 'Take a screenshot to verify the sketch is open and highlighted, then retry.');
-          }
-
-          // 3d. click the "Revolve axis" field to enter axis-select mode, then click the sketch outline — the app resolves the click to a linear edge of the solid/sketch as the axis
-          const axisField = await shimAny.evaluate<{ x: number; y: number } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.os-param-query-list')];
-              const axisEl = els.find(el => /^Revolve axis/i.test((el.textContent || '').replace(/\\s+/g, ' ').trim()));
-              if (!axisEl) return null;
-              const r = axisEl.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!axisField) {
-            await closeDialogIfOpen(shimAny);
-            throw new OnshapeError('not_supported', 'No "Revolve axis" field found in the dialog — not guessing the axis.', undefined, 'Inspect the open revolve dialog (or take a screenshot) and update the tool.');
-          }
-          await shimAny.clickAt(axisField.x, axisField.y);
-          await sleep(1000);
-          // Click the middle of the long edge of the detected outline — clicking the center of the
-          // outline bbox would hit the interior of the (already-selected) region instead of the axis line.
-          const bbox = outline.bbox ?? [0, 0, 1, 1];
-          const stripW = bbox[2] - bbox[0];
-          const stripH = bbox[3] - bbox[1];
-          const longAxisHorizontal = stripW >= stripH;
-          const clickX = longAxisHorizontal ? Math.round((bbox[0] + bbox[2]) / 2) : bbox[0] + 2;
-          const clickY = longAxisHorizontal ? bbox[1] + 2 : Math.round((bbox[1] + bbox[3]) / 2);
-          await shimAny.clickAt(clickX, clickY);
-          await sleep(2000);
-
-          // 3e. verify the axis field now lists an axis — the click must have selected one
-          const axisSelected = await shimAny.evaluate<{ text: string; remaining: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.os-param-query-list')];
-              const axisEl = els.find(el => /^Revolve axis/i.test((el.textContent || '').replace(/\\s+/g, ' ').trim()));
-              if (!axisEl) return null;
-              const t = (axisEl.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
-              // strip the label + any trailing remove-icon text before checking for a real selection
-              const remaining = t.replace(/^Revolve axis\\s*/i, '').replace(/\\s*\u00d7\\s*$/, '').trim();
-              return { text: t, remaining };
-            })()`,
-          );
-          if (!axisSelected || !/Edge|Line|Arc|Cyl|Circle|Entity|Surface|Sketch/i.test(axisSelected.remaining)) {
-            await closeDialogIfOpen(shimAny);
-            throw new OnshapeError('not_supported', `The click on the sketch outline did not populate the Revolve axis field ("${axisSelected?.text ?? 'missing'}") — no axis is selected, so the revolve would commit red. Not committing.`, undefined, 'Take a screenshot to verify the sketch and axis field state, then retry. The axis selection requires a visible sketch outline in the viewport.');
+            throw new OnshapeError('not_supported', 'The Revolve axis field did not populate via tree or viewport picking — no axis is selected, so the revolve would commit red. Not committing.', undefined, 'Take a screenshot to verify the sketch and axis field state, then retry.');
           }
 
           // 4. handle the Full revolve default: for partial angles, uncheck Full revolve first
@@ -3261,9 +3439,27 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             }
             await shimAny.insertText(angleStr);
             await sleep(200);
+            const readback = await shimAny.evaluate<string | null>(
+              `(() => {
+                const sels = ['input.os-param-number', 'input[type="number"]', 'input[type="text"]'];
+                const els = [...document.querySelectorAll(sels.join(','))].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0; });
+                const inp = els.find(el => {
+                  let node = el;
+                  for (let i = 0; i < 4 && node; i++) {
+                    if (/angle|degree|sweep|revolut|rotation|spin|revolve/i.test((node.textContent || ''))) return true;
+                    node = node.parentElement;
+                  }
+                  return false;
+                });
+                return inp ? String(inp.value ?? '') : null;
+              })()`,
+            );
+            if (readback === null || Number(readback) !== angle) {
+              throw new OnshapeError('not_supported', `Partial revolve angle did not read back as ${angle} (field shows "${readback ?? 'missing'}") — not committing an unverified angle.`, undefined, 'Inspect the open revolve dialog and retry.');
+            }
           }
 
-          // The axis is selected via the verified canvas click in step 3d/3e above (the app resolves the click to a linear edge of the solid/sketch) — no typing into any axis field.
+          // The axis is selected via the verified query-list/tree or hover-pick in step 3c above.
 
           // 5. commit OK
           let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
@@ -3329,7 +3525,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
           }
 
           await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'feature commit');
-          return { newFeatures, revolveLabel: revolve.label, angleField: angleField?.name ?? '', axisLabel: axis ?? '' };
+          return { newFeatures, revolveLabel: revolve.label, angleField: angleField?.name ?? '', selectedAxis };
         }, { kind: 'write' });
 
         const shot = await shimAny.captureScreenshot();
@@ -3338,7 +3534,7 @@ export function makeSketchTools(shimAny: typeof shim, schedule: ScheduleFn): Too
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `revolve: ${sketchName} — angle ${angle} deg${axis ? ` (axis: ${axis} — recorded label, axis selected by canvas click)` : ''} on ${plane} plane (via Revolve control "${applied.revolveLabel}", regions auto-selected, axis selected via viewport click${applied.angleField ? `, angle typed via CDP into "${applied.angleField}"` : ''}) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (screenshot provided).`,
+              text: `revolve: ${sketchName} — angle ${angle} deg${axis ? ` (requested axis: ${axis})` : ''} on ${plane} plane (via Revolve control "${applied.revolveLabel}", regions auto-selected, axis "${applied.selectedAxis}" via query-list/tree or hover picking${applied.angleField ? `, angle typed via CDP into "${applied.angleField}"` : ''}) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (screenshot provided).`,
             },
           ],
         };

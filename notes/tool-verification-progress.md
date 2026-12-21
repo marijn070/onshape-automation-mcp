@@ -12,7 +12,7 @@ Sketch: `create_sketch_line`, `create_sketch_rectangle`, `create_sketch_circle`,
 
 Variables: `create_variable_studio`, `set_variable`
 
-Body: `create_shell`, `create_extrude`, `create_hole`, `create_mirror`, `create_boolean`, `create_chamfer`, `create_fillet`, `edit_fillet`, `create_move_face`, `create_wrap`, `create_split`, `create_replace_face`, `create_transform`, `create_body_draft`, `create_face_blend`, `create_draft`, `create_modify_fillet`, `create_sheet_metal_base_feature`, `create_sheet_metal_flange`, `create_sheet_metal_face_flange`, `create_sheet_metal_thickness_change`, `create_thicken`, `create_plane`, `create_rib`, `create_sweep`, `create_loft`
+Body: `create_shell`, `create_extrude`, `create_hole`, `create_mirror`, `create_boolean`, `create_chamfer`, `create_fillet`, `edit_fillet`, `create_move_face`, `create_wrap`, `create_split`, `create_replace_face`, `create_transform`, `create_body_draft`, `create_face_blend`, `create_draft`, `create_modify_fillet`, `create_frame`, `create_sheet_metal_base_feature`, `create_sheet_metal_flange`, `create_sheet_metal_face_flange`, `create_sheet_metal_thickness_change`, `create_thicken`, `create_plane`, `create_rib`, `create_sweep`, `create_loft`
 
 ## Broken
 

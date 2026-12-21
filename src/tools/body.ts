@@ -3530,6 +3530,206 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
     },
 
     {
+      name: 'create_frame',
+      description:
+        'Create a FRAME feature in the current Part Studio via CDP — sweeps a small closed profile sketch along a path sketch/edge into structural frame segments. ' +
+        'Flow: validate (profileSketchName/pathSketchName exact tree labels, plane="top") → snapshot the feature tree → activate "Frame" via the Search tools palette → activate the dialog\'s profileSketch reference picker (feature-type="frame") and verify it shows the requested sketch\'s internal id (first sketch = 1001, second = 1002, ...) → focus the dialog\'s selections query-list and select the exact path-sketch row from the feature tree, verifying the field reads back the expected sketch → pre-OK regen guard (dialog title error / disabled OK cancels, never commits) → commit OK only when enabled → verify the dialog closed, a new Frame feature appeared in the tree, and it is not in red/error state. ' +
+        'The profile sketch must be a small closed loop and the path sketch an open chain (a single straight line is the simplest valid path). ' +
+        'Best-effort: on any unverified step the dialog is cancelled and not_supported is thrown — never commit unverified.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          profileSketchName: {
+            type: 'string',
+            description: 'Exact name of the already-committed profile sketch in the feature tree (e.g. "Sketch 1"). Resolved from the live feature tree by exact label — never guessed.',
+          },
+          pathSketchName: {
+            type: 'string',
+            description: 'Exact name of the already-committed path sketch in the feature tree (e.g. "Sketch 2"). Resolved from the live feature tree by exact label — never guessed.',
+          },
+          plane: {
+            type: 'string',
+            enum: ['top'],
+            description: 'Confirmation only — only "top" is verified. The frame flow uses the named sketches as committed; this does not re-create them.',
+          },
+        },
+        required: ['profileSketchName', 'pathSketchName', 'plane'],
+      },
+      handler: async (args) => {
+        const profileSketchName = asString(args.profileSketchName, 'profileSketchName');
+        const pathSketchName = asString(args.pathSketchName, 'pathSketchName');
+        const plane = asString(args.plane, 'plane');
+        if (plane.toLowerCase() !== 'top') {
+          throw new OnshapeError('validation', `create_frame plane must be "top" (only "top" verified), got "${plane}"`, undefined, 'Pass plane: "top".');
+        }
+        if (profileSketchName.toLowerCase() === pathSketchName.toLowerCase()) {
+          throw new OnshapeError('validation', 'profileSketchName and pathSketchName must be different sketches', undefined, 'Pass the profile sketch and the path sketch as two distinct committed sketches.');
+        }
+
+        const applied = await schedule(async () => {
+          // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
+          const beforeRaw = await shimAny.evaluate<string>(
+            `(() => {
+              const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
+              const partsHeaderIndex = all.findIndex((el) => /^Parts/.test((el.textContent || '').trim()));
+              const scoped = partsHeaderIndex === -1 ? all : all.slice(0, partsHeaderIndex);
+              const out = [];
+              for (const el of scoped) {
+                const id = el.dataset.id;
+                if (!id) continue;
+                if (id.endsWith('_node_id')) continue;
+                const name = (el.querySelector('.os-list-item-name')?.textContent || '').trim() || (el.textContent || '').trim().slice(0, 80);
+                if (!name || /^Parts/.test(name)) continue;
+                out.push({ id, name });
+              }
+              return JSON.stringify(out);
+            })()`,
+          );
+          let before: Array<{ id: string; name: string }> = [];
+          try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
+
+          let okClicked = false;
+          try {
+            // 2. activate the Frame tool via the "Search tools" command palette (never toolbar-icon label matching)
+            const frameLabel = await activateToolViaSearch(shimAny, 'Frame', 'frame');
+
+            // 3. Profile: the Frame dialog's profileSketch control is a reference
+            //    picker, not a query-list. Clicking it sets the profile to the first
+            //    sketch in the tree, displayed by its internal sketch id ("1001" for
+            //    the first sketch, 1002 for the second, ...). Verify the displayed id
+            //    against the requested sketch's position among the tree's sketch rows.
+            const sketchRows = before.filter((f) => /^Sketch\b/i.test(f.name));
+            const profileIndex = sketchRows.findIndex((f) => f.name.toLowerCase() === profileSketchName.toLowerCase());
+            if (profileIndex === -1) {
+              await cancelOpenDialog(shimAny);
+              throw new OnshapeError('not_supported', `Profile sketch "${profileSketchName}" is not a Sketch row in the live feature tree (sketches: ${sketchRows.map((f) => f.name).join(', ') || '(none)'}). Not guessing.`, undefined, 'Confirm the exact sketch name via get_features, then retry.');
+            }
+            const expectedProfileId = String(1000 + profileIndex + 1);
+            const profHost = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => { const h = document.querySelector('.ns-dialog-panel[feature-type="frame"] [data-parameter-id="profileSketch"]'); if (!h) return null; const r = h.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+            ) ?? null;
+            if (!profHost || !profHost.x || !profHost.y) {
+              await cancelOpenDialog(shimAny);
+              throw new OnshapeError('not_supported', 'Could not locate the Frame dialog\'s profileSketch picker. Not guessing.', undefined, 'Inspect the open Frame dialog and update create_frame.');
+            }
+            await shimAny.clickAt(profHost.x, profHost.y);
+            await sleep(1200);
+            const profileEntry = await shimAny.evaluate<string | null>(
+              `(() => { const h = document.querySelector('.ns-dialog-panel[feature-type="frame"] [data-parameter-id="profileSketch"] .os-param-query-list-entry-text'); return h ? h.textContent.trim() : null; })()`,
+            );
+            if (profileEntry !== expectedProfileId) {
+              await cancelOpenDialog(shimAny);
+              throw new OnshapeError('not_supported', `Frame profile picker shows "${profileEntry ?? '(no entry)'}" but "${profileSketchName}" (sketch #${profileIndex + 1} in the tree) is expected to be internal id "${expectedProfileId}" — the profile is not verified. Not committing.`, undefined, 'Only the first sketch in the tree is verified as the Frame profile; create the profile sketch first, or inspect the Frame dialog.');
+            }
+
+            // 4. Path: focus the "selections" query-list, click the exact path-sketch
+            //    tree row, then read the field back — it must name the path sketch.
+            const selField = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => { const w = document.querySelector('.ns-dialog-panel[feature-type="frame"] [data-parameter-id="selections"] .os-param-query-list'); if (!w) return null; const r = w.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+            ) ?? null;
+            if (!selField || !selField.x || !selField.y) {
+              await cancelOpenDialog(shimAny);
+              throw new OnshapeError('not_supported', 'Could not locate the Frame dialog\'s "selections" query-list field. Not guessing.', undefined, 'Inspect the open Frame dialog and update create_frame.');
+            }
+            await shimAny.clickAt(selField.x, selField.y);
+            await sleep(500);
+            const pathRow = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
+              `(() => {
+                const needle = ${JSON.stringify(pathSketchName)}.toLowerCase();
+                const items = [...document.querySelectorAll('div.os-list-item[data-id]')];
+                const nameOf = (i) => (i.querySelector('.os-list-item-name')?.textContent || '').trim() || (i.textContent || '').trim();
+                const best = items.find(i => nameOf(i).toLowerCase() === needle);
+                if (!best) return null;
+                const r = best.getBoundingClientRect();
+                if (r.width < 5 || r.height < 5) return null;
+                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: nameOf(best).slice(0, 80) };
+              })()`,
+            );
+            if (!pathRow || !pathRow.x || !pathRow.y) {
+              await cancelOpenDialog(shimAny);
+              throw new OnshapeError('not_supported', `Could not locate path sketch "${pathSketchName}" (exact name) in the live DOM. Not guessing.`, undefined, 'Confirm the exact sketch name via get_features, then retry.');
+            }
+            await shimAny.clickAt(pathRow.x, pathRow.y);
+            await sleep(1200);
+            const selEntry = await shimAny.evaluate<string | null>(
+              `(() => { const w = document.querySelector('.ns-dialog-panel[feature-type="frame"] [data-parameter-id="selections"] .os-param-query-list'); return w ? (w.innerText || '').replace(/\s+/g, ' ').trim() : null; })()`,
+            );
+            if (!selEntry || !selEntry.toLowerCase().includes(pathSketchName.toLowerCase())) {
+              await cancelOpenDialog(shimAny);
+              throw new OnshapeError('not_supported', `Selecting "${pathSketchName}" did not fill the Frame dialog's "selections" field (field now shows: "${selEntry ?? '(no field)'}") — not committing an unconfigured frame.`, undefined, 'Inspect the open Frame dialog selection flow and update create_frame.');
+            }
+            const selectedProfile = profileSketchName;
+            const selectedPath = pathRow.name;
+
+            // 5. Pre-OK regen guard: a dialog title error (e.g. "did not regenerate") or a
+            //    disabled OK means the frame is not configured — cancel, never commit.
+            await sleep(1200);
+            const regenError = await shimAny.evaluate<string | null>(
+              `(() => { const t = document.querySelector('.ns-dialog-panel[feature-type="frame"] .ns-dialog-title'); return t ? (t.getAttribute('data-bs-original-title') || '') : null; })()`,
+            );
+            if (regenError && /did not regenerate/i.test(regenError)) {
+              await cancelOpenDialog(shimAny);
+              throw new OnshapeError('not_supported', `Frame dialog reports a regen error before commit: ${regenError} — not committing an invalid frame.`, undefined, 'Check the profile is a small closed loop on a plane perpendicular to the path, and the path is an open chain.');
+            }
+            const okState = await shimAny.evaluate<{ x: number; y: number; disabled: boolean } | null>(
+              `(() => {
+                const el = document.querySelector('.ns-dialog-panel[feature-type="frame"] .ns-dialog-button-ok') || [...document.querySelectorAll('.ns-dialog-panel, [role="dialog"]')].filter(d => d.getBoundingClientRect().width > 50)[0]?.querySelector('.ns-dialog-button-ok');
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                if (r.width < 5) return null;
+                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), disabled: el.classList.contains('disabled') || el.hasAttribute('disabled') };
+              })()`,
+            ) ?? null;
+            if (!okState) {
+              await cancelOpenDialog(shimAny);
+              throw new OnshapeError('not_supported', 'Could not find the OK button in the Frame dialog. Cancel any active dialog before retrying.');
+            }
+            if (okState.disabled) {
+              await cancelOpenDialog(shimAny);
+              throw new OnshapeError('not_supported', 'OK is disabled in the Frame dialog — the Profile/Path selection did not take. Not committing.', undefined, 'Select the profile and path in the dialog, commit via OK in the UI, then update create_frame.');
+            }
+
+            // 6. COMMIT via OK (only when enabled, verified above).
+            await dismissAlertBubbles(shimAny);
+            okClicked = true;
+            await shimAny.clickAt(okState.x, okState.y);
+            let closed = await waitForDialogClosed(shimAny);
+            if (!closed) {
+              await shimAny.clickAt(okState.x, okState.y);
+              closed = await waitForDialogClosed(shimAny);
+            }
+            if (!closed) {
+              throw new OnshapeError('not_supported', 'Clicked OK but the Frame dialog did not close — the frame may not have committed. Inspect the dialog before retrying.');
+            }
+
+            // 7. Verify a new Frame feature appeared in the tree and is green.
+            const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
+            if (newFeatures.length === 0) {
+              throw new OnshapeError('not_supported', `Frame committed but the feature tree shows no new feature (before: ${before.length}) — verification is not observable from the browser. Verify the result in the UI.`, undefined, 'Inspect the feature tree before retrying.');
+            }
+            const frameFeatures = newFeatures.filter((f) => /frame/i.test(f.name));
+            if (frameFeatures.length === 0) {
+              throw new OnshapeError('not_supported', `Frame committed but no new Frame feature appeared in the tree (new: ${newFeatures.map((f) => f.name).join(', ')}). Not reporting success.`, undefined, 'Inspect the feature tree before retrying.');
+            }
+            await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Frame');
+
+            return { newFeatures, frameLabel, selectedProfile, selectedPath, profileId: expectedProfileId };
+          } catch (err) {
+            if (!okClicked) await cancelOpenDialog(shimAny).catch(() => {});
+            throw err;
+          }
+        }, { kind: 'write' });
+
+        return {
+          content: [{
+            type: 'text',
+            text: `frame: profile "${applied.selectedProfile}" along path "${applied.selectedPath}" (via Frame control "${applied.frameLabel}", profile internal id "${applied.profileId}", selections field) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} — dialog closed and feature green.`,
+          }],
+        };
+      },
+    },
+
+    {
       name: 'create_enclose',
       description:
         'Create an ENCLOSE feature in the current Part Studio via CDP — encloses a closed loop of selected faces into a solid. ' +

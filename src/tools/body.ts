@@ -1,6 +1,6 @@
 import * as shim from '../shim';
 import { selectEdgeAt, type EdgeSelectResult } from '../edge-selection';
-import { selectFaceAt } from '../face-selection';
+import { selectFaceAt, type FaceSelectResult } from '../face-selection';
 import { resolveUserId } from '../userId';
 import { OnshapeError } from '../errors';
 import { asBool, asNumber, asString, asStringArray } from '../validate';
@@ -32,8 +32,36 @@ function keyCharForCode(code: string): string {
  *  Finds the visible input whose ancestor chain matches `labelRegex` (or falls back to a
  *  single unlabeled numeric input, then to the first os-param-number input), clears it
  *  programmatically, inserts the value, and verifies it landed. Throws on error. */
+/** Dismiss visible `.osx-message-bubble` alert banners. These dock at the top of the
+ *  viewport and can overlay the dialog header's OK/cancel buttons (elementFromPoint
+ *  returns the bubble, so clicks meant for OK are swallowed). Clicks each bubble's
+ *  `.close-button` until none remain visible. Never throws. */
+async function dismissAlertBubbles(shimAny: typeof shim): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let pos: { x: number; y: number } | null = null;
+    try {
+      pos = (await shimAny.evaluate<{ x: number; y: number } | null>(`(() => {
+        const b = [...document.querySelectorAll('.osx-message-bubble .close-button button')].find(el => el.getBoundingClientRect().width > 3 && el.getBoundingClientRect().height > 3);
+        if (!b) return null;
+        const r = b.getBoundingClientRect();
+        return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+      })()`)) ?? null;
+    } catch {
+      return;
+    }
+    if (!pos || !pos.x || !pos.y) return;
+    try {
+      await shimAny.clickAt(pos.x, pos.y);
+      await sleep(600);
+    } catch {
+      return;
+    }
+  }
+}
+
 /** Best-effort: close an open dialog (the red X / cancel icon, or Escape as fallback). Never throws — cancellation is a cleanup step, not a success condition. */
 async function cancelOpenDialog(shimAny: typeof shim): Promise<void> {
+  await dismissAlertBubbles(shimAny);
   try {
     const pos = await shimAny.evaluate<{ x: number; y: number } | null>(
       `(() => {
@@ -2568,31 +2596,30 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
     {
       name: 'create_move_face',
       description:
-        'Move an EXISTING face on the current Part Studio via CDP — best-effort drive of an existing solid body (does not create a new part and does not draw anything — an existing part must already be committed; verify it with get_features/take_screenshot first). ' +
-        'Flow: validate (plane="top" — only "top" verified; only axis translation x/y/z is best-effort supported — rotation and offset are NOT supported by this tool) → verify the target exists in the feature tree (DOM) → click the target → click the Move Face control (resolved empirically from the live DOM — /move.?face/i, never guessed) → configure translation (axis control and amount field, both resolved from live DOM — never guessed) → commit OK → verify a new feature in the tree → screenshot. ' +
-        'This is a best-effort drive of an existing 3D feature via CDP: the tree click, the Move Face control, the axis/amount controls and the OK commit are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. ' +
-        'Side effect on the current Part Studio on success — a face is moved (exact axis/scope NOT verifiable from the browser; confirm in the returned screenshot). ' +
-        'Best-effort: only axis translation is supported (this tool has no moveAxis parameter — rotation and offset modes are not supported, not approximated); if the Move Face control, the axis control or the amount field cannot be resolved, or the OK commit cannot be found, the tool reports not_supported and does NOT commit.',
+        'Move a face of the current Part Studio solid via CDP — drives the real "Move face" dialog (does not create a new part). ' +
+        'Flow: snapshot the feature tree → activate Move face via the Search tools palette (Enter activates; a plain click on the palette row does not) → set Move face type to Translate → select a face in the 3D viewport at the canvas centre (selectFaceAt, hover-verified) and verify "Faces to move" lists a Face of … → set Direction by clicking the datum plane for the requested axis (z→Top, y→Front, x→Right) and verify the Direction entry → type the amount into the translationDistance field → commit OK (only when enabled) → verify the dialog closed, a new feature appeared in the tree, and it is not in red/error state. ' +
+        'Side effect on the current Part Studio on success — a face is moved along the datum-plane normal by the amount. ' +
+        'Best-effort: if the palette, the face selection, the type/direction controls, the distance field or the OK commit cannot be verified, the tool cancels the dialog and reports not_supported instead of committing an unverified move.',
       inputSchema: {
         type: 'object',
         properties: {
           plane: {
             type: 'string',
             enum: ['top'],
-            description: 'Datum plane the target part lives on (only "top" verified). Used for confirmation text and validation — the move-face flow does not re-create the part.',
+            description: 'Datum plane the target part lives on (only "top" verified). Used for validation/confirmation only.',
           },
           targetLabel: {
             type: 'string',
-            description: 'Optional target feature/face to move (a label as it appears in the live UI). When omitted, the currently selected feature in the feature tree is targeted and the tool errors if no target is selectable.',
+            description: 'Optional existing feature label (e.g. "Extrude 1") — verified present in the feature tree before opening the dialog. The face itself is picked in the viewport; the label is not a face selector.',
           },
           axis: {
             type: 'string',
             enum: ['x', 'y', 'z'],
-            description: 'Translation axis (x/y/z) — only axis translation is best-effort supported. Rotation and offset modes are NOT supported by this tool (no moveAxis parameter) and are not supported. Defaults to "z".',
+            description: 'Translation axis — realised via the Direction datum plane (x→Right, y→Front, z→Top). Defaults to "z".',
           },
           amount: {
             type: 'number',
-            description: 'Translation amount (finite, non-zero number; e.g. 5). Typed via insertText into the live amount field — only when a field exists; if no editable amount field is found the tool does not guess.',
+            description: 'Translation amount (finite, non-zero number; e.g. 5). Typed into the translationDistance field.',
           },
         },
         required: ['plane'],
@@ -2600,58 +2627,34 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
       handler: async (args) => {
         const plane = asString(args.plane ?? 'top', 'plane');
         if (plane !== 'top') {
-          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified — use the default view and an existing part on the Top plane.');
+          throw new OnshapeError('validation', `Unsupported plane "${plane}"`, undefined, 'Only "top" is verified.');
         }
         const targetLabel = args.targetLabel !== undefined ? asString(args.targetLabel, 'targetLabel') : undefined;
-        const axisRaw = args.axis !== undefined ? asString(args.axis, 'axis') : undefined;
-        const axis = axisRaw ?? 'z';
+        const axis = args.axis !== undefined ? asString(args.axis, 'axis') : 'z';
         if (!['x', 'y', 'z'].includes(axis)) {
-          throw new OnshapeError('validation', `Unsupported axis "${axis}"`, undefined, 'Only x/y/z translation is best-effort supported — rotation and offset are NOT supported by this tool.');
+          throw new OnshapeError('validation', `Unsupported axis "${axis}"`, undefined, 'Only x/y/z translation is supported (Direction datum plane: x→Right, y→Front, z→Top).');
         }
         if (args.amount === undefined) {
-          throw new OnshapeError('validation', 'Missing "amount" — this tool only performs axis translation and requires a finite, non-zero amount', undefined, 'Provide "amount" (and optionally "axis", defaulting to "z"). Rotation and offset are not supported by this tool.');
+          throw new OnshapeError('validation', 'Missing "amount" — this tool only performs axis translation and requires a finite, non-zero amount', undefined, 'Provide "amount" (and optionally "axis", defaulting to "z").');
         }
         const amount = asNumber(args.amount, 'amount');
         if (amount === 0) {
           throw new OnshapeError('validation', 'amount must be non-zero', undefined, 'Use a non-zero translation amount, e.g. 5.');
         }
+        const directionPlane = axis === 'x' ? 'Right' : axis === 'y' ? 'Front' : 'Top';
 
-        // 0. verify the target exists — best-effort target/feature resolution (never guessed)
-        const target = await shimAny.evaluate<{ name: string | null; target: boolean; x: number; y: number } | null>(
-          `(() => {
-            if (${JSON.stringify(targetLabel ?? null)} !== null) {
-              const needle = ${JSON.stringify(targetLabel ?? '')}.toLowerCase();
-              const els = [...document.querySelectorAll('div.os-list-item[data-id], [role="option"], [role="menuitem"], button, [aria-label]')];
-              const el = els.find(el => {
-                const t = [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title')].filter(Boolean).join(' ').trim().toLowerCase();
-                return t.includes(needle);
-              });
-              if (!el) return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { name: ${JSON.stringify(targetLabel ?? '')}, target: true, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            }
-            const items = [...document.querySelectorAll('div.os-list-item[data-id]')];
-            const sel = items.find(el => el.getAttribute('aria-selected') === 'true' || /selected|active/i.test(String(el.className || '')));
-            if (!sel) return null;
-            const name = (sel.querySelector('.os-list-item-name')?.textContent || '').trim() || (sel.textContent || '').trim().slice(0, 80);
-            if (!name) return null;
-            const r = sel.getBoundingClientRect();
-            if (r.width < 5 || r.height < 5) return null;
-            return { name, target: false, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-          })()`,
-        );
-        if (!target || !target.name || !target.x || !target.y) {
-          if (targetLabel) {
-            throw new OnshapeError('not_supported', `Could not resolve target "${targetLabel}" in the live DOM — the target-selection UI flow is unreliable in the browser. Not guessing.`, undefined, 'Take a screenshot to confirm the target label as it appears in the UI, or omit targetLabel and select the target feature in the feature tree first.');
+        if (targetLabel) {
+          const exists = await shimAny.evaluate<boolean>(
+            `(() => [...document.querySelectorAll('div.os-list-item[data-id]')].some(el => (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim() === ${JSON.stringify(targetLabel)}))()`,
+          );
+          if (!exists) {
+            throw new OnshapeError('validation', `Target "${targetLabel}" not found in the feature tree`, undefined, 'Check the feature label with get_features and retry.');
           }
-          throw new OnshapeError('validation', 'No targetLabel provided and no feature is selected in the feature tree — pass "targetLabel" or select the target feature first', undefined, 'Select the face/feature to move in the feature tree, or pass its label as "targetLabel", then retry.');
         }
-        const targetName = target.name;
-        const targetIsLabeled = target.target;
 
         const applied = await schedule(async () => {
-          // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
+          // 1. snapshot the feature tree BEFORE activation (activating Move face
+          //    immediately inserts a pending "Move face N" row).
           const beforeRaw = await shimAny.evaluate<string>(
             `(() => {
               const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
@@ -2660,8 +2663,7 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
               const out = [];
               for (const el of scoped) {
                 const id = el.dataset.id;
-                if (!id) continue;
-                if (id.endsWith('_node_id')) continue;
+                if (!id || id.endsWith('_node_id')) continue;
                 const name = (el.querySelector('.os-list-item-name')?.textContent || '').trim() || (el.textContent || '').trim().slice(0, 80);
                 if (!name || /^Parts/.test(name)) continue;
                 out.push({ id, name });
@@ -2672,105 +2674,144 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           let before: Array<{ id: string; name: string }> = [];
           try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
 
-          // 2. click the target (feature/face) to focus it (coords resolved from the live DOM)
-          await shimAny.clickAt(target.x, target.y);
-          await sleep(1000);
-
-          // 3. resolve + click the Move Face control (never guessed)
-          const moveFace = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /move.?face/i.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
+          // 2. activate Move face via the Search tools palette. A plain click on
+          //    the palette row only highlights it in the live DOM; Enter commits.
+          const alreadyOpen = await shimAny.evaluate<boolean>(
+            `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="moveFace"]'); return !!d && d.getBoundingClientRect().width > 50; })()`,
           );
-          if (!moveFace || !moveFace.x || !moveFace.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Move Face control — no button/menu item matching /move.?face/i found in the live DOM. Not guessing.', undefined, 'Inspect the open body/feature tab (move-face toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
-          }
-          await shimAny.clickAt(moveFace.x, moveFace.y);
-          await sleep(1200);
-
-          // 4. configure the translation — resolve + click the axis control (best-effort, never guessed)
-          const axisControl = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const needle = ${JSON.stringify(axis)};
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="radio"], label, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const re = new RegExp('(^|[^a-z0-9])' + needle + '([^a-z0-9]|$)', 'i');
-              const named = els.filter(el => { const h = hay(el); return h.length <= 60 && re.test(h); });
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!axisControl || !axisControl.x || !axisControl.y) {
-            throw new OnshapeError('not_supported', `Could not locate an axis control for "${axis}" in the live DOM — the Move Face dialog may not expose the axis in the browser. Not committing an unverified axis.`, undefined, 'Inspect the open move-face dialog — the axis control may be a button/radio the browser cannot resolve — then update the tool.');
-          }
-          await shimAny.clickAt(axisControl.x, axisControl.y);
-          await sleep(600);
-
-          // 5. find the amount field, clear it, type, verify
-          const amountStr = String(amount);
-          const amountField = await typeIntoQuantityField(shimAny, 'translate|amount|distance|value|move|offset', 'amount', amountStr);
-
-          // 6. commit OK
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-              `(() => {
-                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
+          if (!alreadyOpen) {
+            let inputPos = await findSearchInput(shimAny);
+            if (!inputPos) {
+              const trigger = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => {
+                const el = [...document.querySelectorAll('.command-search-trigger, [class*="search-trigger"]')].find(e => e.getBoundingClientRect().width > 20 && e.getBoundingClientRect().height > 10);
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
                 return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-              })()`,
-            );
+              })()`) ?? null;
+              if (!trigger) throw new OnshapeError('not_supported', 'Could not locate the "Search tools" trigger — the command palette is not available. Not guessing.', undefined, 'Inspect the toolbar, then retry.');
+              await shimAny.clickAt(trigger.x, trigger.y);
+              await sleep(1200);
+              inputPos = await findSearchInput(shimAny);
+              if (!inputPos) throw new OnshapeError('not_supported', 'Clicked the "Search tools" trigger but the command palette did not open. Not guessing.', undefined, 'Inspect the toolbar state, then retry.');
+            }
+            await shimAny.clickAt(inputPos.x, inputPos.y);
+            await sleep(300);
+            await shimAny.evaluate<void>(`(() => { const el = [...document.querySelectorAll('input[placeholder="Search tools"]')][0]; if (el) { el.focus(); el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } })()`);
+            await sleep(400);
+            await shimAny.insertText('Move face');
+            await sleep(1200);
+            const found = await shimAny.evaluate<boolean>(`(() => [...document.querySelectorAll('.command-search-list .toolbar-item')].some(el => { const r = el.getBoundingClientRect(); return r.width > 20 && r.height > 5 && (el.textContent || '').trim().toLowerCase() === 'move face'; }))()`);
+            if (!found) throw new OnshapeError('not_supported', 'Could not resolve "Move face" in the tool search. Not guessing.', undefined, 'Check the exact tool name in the tool search palette.');
+            await shimAny.pressKey('Enter', 'Enter');
+            await sleep(2000);
           }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the OK button — the move-face flow may not have completed. Cancel any active dialog in the UI before retrying.');
+          const dialogOpen = await shimAny.evaluate<boolean>(
+            `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="moveFace"]'); return !!d && d.getBoundingClientRect().width > 50; })()`,
+          );
+          if (!dialogOpen) {
+            throw new OnshapeError('not_supported', 'Search tools activated "Move face" but no moveFace dialog opened. Not continuing unverified.', undefined, 'Inspect the open tab and the search palette result, then retry.');
           }
 
-          // 7. verify the feature tree shows a new feature
-          const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
-          if (newFeatures.length === 0) {
-            throw new OnshapeError('not_supported', `Move Face committed but the feature tree shows no new feature (before: ${before.length}) — the move may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the move-face dialog needs a different commit control, update the tool.');
+          let okClicked = false;
+          try {
+            // 3. set Move face type to Translate (default is Offset).
+            const typeNow = await shimAny.evaluate<string | null>(
+              `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="moveFace"]'); const el = d?.querySelector('[data-parameter-id="moveFaceType"] .os-select-match-text'); return el ? el.textContent.trim() : null; })()`,
+            );
+            if (typeNow !== 'Translate') {
+              const selPos = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="moveFace"] [data-parameter-id="moveFaceType"] .osx-select-container'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`) ?? null;
+              if (!selPos) throw new OnshapeError('not_supported', 'Could not locate the Move face type select. Not guessing.', undefined, 'Inspect the open move-face dialog.');
+              await shimAny.clickAt(selPos.x, selPos.y);
+              await sleep(1000);
+              const rowPos = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => { const el = [...document.querySelectorAll('.osx-select-choices-row')].find(e => (e.textContent || '').trim() === 'Translate'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`) ?? null;
+              if (!rowPos) throw new OnshapeError('not_supported', 'Could not resolve the "Translate" row in the Move face type dropdown. Not guessing.', undefined, 'Inspect the open move-face dialog.');
+              await shimAny.clickAt(rowPos.x, rowPos.y);
+              await sleep(1000);
+              const typeAfter = await shimAny.evaluate<string | null>(
+                `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="moveFace"]'); const el = d?.querySelector('[data-parameter-id="moveFaceType"] .os-select-match-text'); return el ? el.textContent.trim() : null; })()`,
+              );
+              if (typeAfter !== 'Translate') throw new OnshapeError('not_supported', `Move face type reads "${typeAfter ?? '(none)'}" after selecting Translate — not committing an unverified move mode.`, undefined, 'Inspect the open move-face dialog and retry.');
+            }
+
+            // 4. select a face in the viewport at the canvas centre (hover-verified).
+            const centre = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => { const c = document.querySelector('canvas'); if (!c) return null; const r = c.getBoundingClientRect(); if (r.width < 100) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`) ?? null;
+            if (!centre) throw new OnshapeError('not_supported', 'Could not locate the 3D viewport canvas. Not guessing a face position.', undefined, 'Open the Part Studio viewport and retry.');
+            const pick = await selectFaceAt(shimAny, centre.x, centre.y, { maxAttempts: 6, searchRadiusPx: 22 });
+
+            // verify "Faces to move" now lists a face (never commit empty)
+            let faceEntry = '';
+            for (let i = 0; i < 10; i++) {
+              await sleep(700);
+              const v = await shimAny.evaluate<string | null>(
+                `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="moveFace"]'); const el = d?.querySelector('[data-parameter-id="moveFaces"] .os-param-query-list-entry-text'); return el ? el.textContent.trim() : null; })()`,
+              );
+              if (v) { faceEntry = v; break; }
+            }
+            if (!faceEntry || !/face/i.test(faceEntry)) {
+              throw new OnshapeError('not_supported', `Face picked at (${pick.x}, ${pick.y}) but "Faces to move" reads "${faceEntry || '(empty)'}" — the selection did not register in the dialog. Not committing.`, undefined, 'Retry — the viewport face must be visible in the default view.');
+            }
+
+            // 5. set Direction via the datum plane for the requested axis.
+            const dirPos = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="moveFace"] [data-parameter-id="direction"] .os-param-query-list'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`) ?? null;
+            if (!dirPos) throw new OnshapeError('not_supported', 'Could not locate the Direction field. Not guessing.', undefined, 'Inspect the open move-face dialog.');
+            await shimAny.clickAt(dirPos.x, dirPos.y);
+            await sleep(600);
+            const planePos = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => { const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(e => (e.querySelector('.os-list-item-name')?.textContent || '').trim() === ${JSON.stringify(directionPlane)}); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width * 0.4), y: Math.round(r.y + r.height / 2) }; })()`) ?? null;
+            if (!planePos) throw new OnshapeError('not_supported', `Could not locate the "${directionPlane}" datum plane in the feature tree. Not guessing.`, undefined, 'Inspect the feature tree, then retry.');
+            await shimAny.clickAt(planePos.x, planePos.y);
+            await sleep(800);
+            let dirEntry = '';
+            for (let i = 0; i < 8; i++) {
+              await sleep(700);
+              const v = await shimAny.evaluate<string | null>(
+                `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="moveFace"]'); const el = d?.querySelector('[data-parameter-id="direction"] .os-param-query-list-entry-text'); return el ? el.textContent.trim() : null; })()`,
+              );
+              if (v) { dirEntry = v; break; }
+            }
+            if (!dirEntry || !new RegExp(directionPlane, 'i').test(dirEntry)) {
+              throw new OnshapeError('not_supported', `Direction reads "${dirEntry || '(empty)'}" after clicking the ${directionPlane} plane — expected "${directionPlane} plane". Not committing an unverified direction.`, undefined, 'Inspect the open move-face dialog and retry.');
+            }
+
+            // 6. type the amount into translationDistance (strict parameter id).
+            const amountField = await typeIntoQuantityField(shimAny, 'distance', 'amount', String(amount), 'translationDistance');
+
+            // 7. commit OK — only when enabled.
+            const okState = await shimAny.evaluate<{ x: number; y: number; disabled: boolean } | null>(`(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="moveFace"] .ns-dialog-button-ok'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), disabled: el.classList.contains('disabled') || el.hasAttribute('disabled') }; })()`) ?? null;
+            if (!okState) throw new OnshapeError('not_supported', 'Could not find the OK button in the move-face dialog. Cancel any active dialog before retrying.');
+            if (okState.disabled) throw new OnshapeError('not_supported', 'OK is disabled in the move-face dialog — the move is not ready to commit. Not committing.', undefined, 'Inspect the open move-face dialog (Faces to move / Direction / Distance) and retry.');
+            okClicked = true;
+            await shimAny.clickAt(okState.x, okState.y);
+            // Regen after a move-face commit can take longer than a plain dialog
+            // close — poll for up to ~40s instead of cancelling a live regen.
+            const closed = await waitForDialogClosed(shimAny, 40, 1000);
+            if (!closed) throw new OnshapeError('not_supported', 'Clicked OK but the move-face dialog did not close — the move may not have committed. Inspect the dialog before retrying.');
+
+            // 8. verify a new feature appeared and is green.
+            const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
+            if (newFeatures.length === 0) {
+              throw new OnshapeError('not_supported', `Move Face committed but the feature tree shows no new feature (before: ${before.length}) — the move may not have applied.`, undefined, 'Inspect the feature tree before retrying.');
+            }
+            await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Move Face');
+            return { newFeatures, faceEntry, dirEntry, amountName: amountField.name, pickedAt: { x: pick.x, y: pick.y } };
+          } catch (e) {
+            // If the moveFace dialog is still open and OK was never clicked,
+            // cancel it so the pending "Move face N" row does not linger.
+            // NEVER cancel after OK — that discards a committing feature.
+            if (!okClicked) {
+            const stillOpen = await shimAny.evaluate<boolean>(
+              `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="moveFace"]'); return !!d && d.getBoundingClientRect().width > 50; })()`,
+            ).catch(() => false);
+              if (stillOpen) await cancelOpenDialog(shimAny).catch(() => {});
+            }
+            throw e;
           }
-          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Move Face');
-          return { newFeatures, moveFaceLabel: moveFace.label, axisLabel: axisControl.label, amountName: amountField.name };
         }, { kind: 'write' });
 
-        const shot = await shimAny.captureScreenshot();
         return {
           content: [
-            { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `move face: ${targetIsLabeled ? `target "${targetName}"` : `feature "${targetName}"`} — ${axis} axis translation by ${amount} on ${plane} plane (via move-face control "${applied.moveFaceLabel}", axis "${applied.axisLabel}", amount typed into "${applied.amountName}") — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (screenshot provided). Note: rotation/offset are NOT supported by this tool.`,
+              text: `move face: ${targetLabel ? `target "${targetLabel}" — ` : ''}face "${applied.faceEntry}" picked at (${applied.pickedAt.x}, ${applied.pickedAt.y}) — ${axis} axis via Direction "${applied.dirEntry}" (Translate, distance typed into "${applied.amountName}") by ${amount} on ${plane} plane — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} — dialog closed and feature green.`,
             },
           ],
         };
@@ -3303,8 +3344,30 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           // 2. activate the Sweep tool via the "Search tools" command palette (user-preferred reliability path — see tool-verification-progress.md)
           const sweepLabel = await activateToolViaSearch(shimAny, 'Sweep', 'sweep');
 
-          // 3. best-effort select the profile + path (live-DOM resolution by label — never guessed)
+          // 3. Select the profile + path. Live-probed flow: the dialog's query-list fields
+          // (data-parameter-id="profiles" / "path") must be FOCUSED first — clicking a tree row
+          // without focusing the field does not reliably fill that field (the OK button can even
+          // enable with only the profile set, committing a red/error feature). Focus the field,
+          // click the exact tree row, then read back the field's entry text ("Faces of <label>" /
+          // "Edges of <label>") before moving on.
           const selectLabel = async (label: string, kind: 'profile' | 'path'): Promise<string> => {
+            const paramId = kind === 'path' ? 'path' : 'profiles';
+            const fieldPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => {
+                const w = document.querySelector('[data-parameter-id="${paramId}"] .os-param-query-list');
+                if (!w) return null;
+                const r = w.getBoundingClientRect();
+                if (r.width < 5 || r.height < 5) return null;
+                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+              })()`,
+            );
+            if (!fieldPos || !fieldPos.x || !fieldPos.y) {
+              await cancelOpenDialog(shimAny);
+              throw new OnshapeError('not_supported', `Could not locate the Sweep dialog's "${paramId}" query-list field — the dialog layout may have changed. Not guessing.`, undefined, 'Inspect the open Sweep dialog and update the field selector in create_sweep.');
+            }
+            await shimAny.clickAt(fieldPos.x, fieldPos.y);
+            await sleep(500);
+
             const el = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
               `(() => {
                 const needle = ${JSON.stringify(label)}.toLowerCase();
@@ -3324,7 +3387,19 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
               throw new OnshapeError('not_supported', `Could not locate ${kindLabel} "${label}" in the live DOM — the profile/path-selection UI flow is unreliable in the browser. Not guessing.`, undefined, `Take a screenshot to confirm the ${kindLabel} label as it appears in the feature tree, then retry.`);
             }
             await shimAny.clickAt(el.x, el.y);
-            await sleep(800);
+            await sleep(900);
+
+            // Read back THIS field: it must now name the selected sketch, not merely be non-empty.
+            const entryText = await shimAny.evaluate<string | null>(
+              `(() => {
+                const w = document.querySelector('[data-parameter-id="${paramId}"] .os-param-query-list');
+                return w ? (w.innerText || '').replace(/\\s+/g, ' ').trim() : null;
+              })()`,
+            );
+            if (!entryText || !entryText.toLowerCase().includes(label.toLowerCase())) {
+              await cancelOpenDialog(shimAny);
+              throw new OnshapeError('not_supported', `Selecting "${label}" did not fill the Sweep dialog's "${paramId}" field (field now shows: "${entryText ?? '(no field)'}") — not committing an unconfigured sweep.`, undefined, 'Inspect the open Sweep dialog selection flow and update create_sweep.');
+            }
             return el.name;
           };
 
@@ -3382,7 +3457,9 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
             throw new OnshapeError('not_supported', 'The sweep is NOT configured — the dialog\'s OK button is disabled, so the profile/path selection did not take. In this dialog, profile and path are filled by selecting entities in the feature tree or the 3D view, which this tool cannot do reliably (edge-selection is deliberately unwired). Not committing.', undefined, 'Select the profile and path in the dialog, commit via the green checkmark in the UI, then update this tool with a verified selection flow.');
           }
 
-          // 5. COMMIT via the checkmark/OK control (never guessed)
+          // 5. COMMIT via the checkmark/OK control (never guessed). Dismiss alert
+          // banners first — they overlay the dialog header and swallow OK clicks.
+          await dismissAlertBubbles(shimAny);
           let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
             `(() => {
               const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
@@ -3440,47 +3517,70 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           return { newFeatures, sweepLabel, selectedProfile, selectedPath, orientation };
         }, { kind: 'write' });
 
-        const shot = await shimAny.captureScreenshot().catch(() => null);
-        const content: Array<{ type: 'image'; data: string; mimeType: 'image/png' } | { type: 'text'; text: string }> = [];
-        if (shot) content.push({ type: 'image', data: shot.base64, mimeType: 'image/png' });
         const orientText = applied.orientation?.found
           ? `keep-profile-orientation: ${applied.orientation.checked ? 'on' : 'off'}${applied.orientation.toggled ? ' (toggled)' : ' (unchanged)'}`
           : 'keep-profile-orientation: no matching checkbox/toggle found in the live UI (left unchanged)';
-        content.push({
-          type: 'text',
-          text: `sweep: ${applied.selectedProfile} → ${applied.selectedPath} (via Sweep control "${applied.sweepLabel}") — ${orientText} — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')}${shot ? ' (screenshot provided).' : ' — screenshot unavailable.'}`,
-        });
-        return { content };
+        return {
+          content: [{
+            type: 'text',
+            text: `sweep: ${applied.selectedProfile} → ${applied.selectedPath} (via Sweep control "${applied.sweepLabel}") — ${orientText} — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')}.`,
+          }],
+        };
       },
     },
 
     {
       name: 'create_enclose',
       description:
-        'Enclose a region from selected faces/surfaces — creates material between them.',
+        'Create an ENCLOSE feature in the current Part Studio via CDP — encloses a closed loop of selected faces into a solid. ' +
+        'Flow: validate (faces >= 2 viewport points, operation) → activate Enclose via the "Search tools" palette → wait for the Entities field → set the operation tab (New/Add/Remove/Intersect) → activate Entities → SELECT EACH FACE in the 3D viewport with selectFaceAt (hover-confirm → click → verified highlight change), verifying the Entities list gains exactly one entry per face AND that the new entry is a face ("Face of …" — a whole-Part or datum-plane pick grows the list too but cannot enclose a region, so it is rejected and the dialog is cancelled) (a selectFaceAt post-click pixel check can be flaky while the entry still lands — the Entities count is the authority) → optionally set Keep tools → commit OK → poll for the dialog to close → verify a new feature in the tree → verify it is not in red/error state. ' +
+        'The selected faces must form a CLOSED loop to build: on a single extruded solid in the default view only two faces are visible, and two faces do not enclose a volume — the feature commits RED and this tool reports not_supported instead of claiming success. Use faces that bound a closed region (e.g. all faces of a hollow/shell part). ' +
+        'Coordinates are viewport-pixel, camera-dependent — take a FRESH take_screenshot before passing faces. ' +
+        'Best-effort: if the dialog cannot be opened, a face cannot be verified, the Entities list does not grow, or the OK commit cannot be found, the tool reports not_supported and does NOT commit.',
       inputSchema: {
         type: 'object',
         properties: {
           faces: {
             type: 'array',
-            items: { type: 'string' },
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number', description: 'Viewport-pixel X of a face to select — from a FRESH take_screenshot (camera-dependent; never reuse stale coordinates).' },
+                y: { type: 'number', description: 'Viewport-pixel Y of a face to select — from a FRESH take_screenshot.' },
+              },
+              required: ['x', 'y'],
+            },
             minItems: 2,
-            description: 'Labels of faces/surfaces that enclose the region (required, at least 2). Resolved from the live DOM by label — never guessed.',
+            description: 'Viewport-pixel centers of the faces that enclose the region (at least 2, in selection order). Each is selected with verified hover+click; the Entities list must grow by one per face. The faces must form a closed loop to build green.',
+          },
+          operation: {
+            type: 'string',
+            enum: ['New', 'Add', 'Remove', 'Intersect'],
+            description: 'Enclose operation tab (default "New" — create a new enclosed solid).',
+          },
+          keepTools: {
+            type: 'boolean',
+            description: 'Optional: set the dialog\'s "Keep tools" checkbox (left unchanged when omitted).',
           },
         },
         required: ['faces'],
       },
       handler: async (args) => {
-        const faces = asStringArray(args.faces, 'faces');
-        for (let i = 0; i < faces.length; i++) {
-          const face = faces[i];
-          if (!face || !face.trim()) {
-            throw new OnshapeError('validation', `faces[${i}] must be a non-empty string`, undefined, 'Pass face/surface labels as non-empty strings.');
-          }
+        const rawFaces = args.faces;
+        if (!Array.isArray(rawFaces) || rawFaces.length < 2) {
+          throw new OnshapeError('validation', `faces must be an array of at least 2 {x, y} viewport points, got ${Array.isArray(rawFaces) ? rawFaces.length : typeof rawFaces}`, undefined, 'Pass at least 2 face centers from a fresh take_screenshot.');
         }
-        if (faces.length < 2) {
-          throw new OnshapeError('validation', `faces must contain at least 2 faces, got ${faces.length}`, undefined, 'Pass at least 2 face/surface labels that enclose the region.');
+        const faces: Array<{ x: number; y: number }> = rawFaces.map((f, i) => {
+          if (!f || typeof f !== 'object') throw new OnshapeError('validation', `faces[${i}] must be an {x, y} object`, undefined, 'Pass face centers as {x, y} viewport-pixel objects.');
+          const x = asNumber((f as Record<string, unknown>).x, `faces[${i}].x`);
+          const y = asNumber((f as Record<string, unknown>).y, `faces[${i}].y`);
+          return { x, y };
+        });
+        const operation = args.operation !== undefined ? asString(args.operation, 'operation') : 'New';
+        if (!['New', 'Add', 'Remove', 'Intersect'].includes(operation)) {
+          throw new OnshapeError('validation', `Unsupported operation "${operation}"`, undefined, 'Use one of: New, Add, Remove, Intersect.');
         }
+        const keepTools = args.keepTools !== undefined ? asBool(args.keepTools, 'keepTools') : undefined;
 
         const applied = await schedule(async () => {
           // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
@@ -3504,157 +3604,179 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           let before: Array<{ id: string; name: string }> = [];
           try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
 
-          // 2. find the Enclose control — live DOM probe, never guessed
-          const enclose = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /enclose/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
+          // 2. activate Enclose via the Search tools palette (never toolbar-icon label matching)
+          const encloseLabel = await activateToolViaSearch(shimAny, 'Enclose', 'Enclose');
 
-          let encloseLabel: string | null = null;
-          if (enclose && enclose.x && enclose.y) {
-            encloseLabel = enclose.label;
-            await shimAny.clickAt(enclose.x, enclose.y);
-            await sleep(1500);
-          } else {
-            // Keyboard-shortcut fallback — resolved live from the v14 keyboardshortcuts API (never guessed)
-            const uid = await resolveUserId(shimAny);
-            const res = await shimAny.evaluate<{ error: string | null; candidates: Array<{ code: string; value: string }> }>(
-              `(async () => {
-                try {
-                  const r = await fetch('/api/v14/keyboardshortcuts/users/' + ${JSON.stringify(uid)}, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
-                  if (!r.ok) return { error: 'HTTP ' + r.status, candidates: [] };
-                  const data = await r.json();
-                  const CODE_RE = /^(?:Key[A-Za-z]|Digit[0-9]|Numpad[0-9]|Arrow[A-Za-z]+|Space|Enter|Escape|Delete|Backspace|Tab|Minus|Equal|Comma|Period|Slash|Backslash|Semicolon|Quote|Backquote|BracketLeft|BracketRight)$/;
-                  const cands = [];
-                  const walk = (node, path) => {
-                    if (node == null) return;
-                    if (Array.isArray(node)) { node.forEach((v, i) => walk(v, path + '[' + i + ']')); return; }
-                    if (typeof node !== 'object') return;
-                    for (const [k, v] of Object.entries(node)) {
-                      if (typeof v === 'string' && /enclose/i.test(v) && CODE_RE.test(k)) cands.push({ code: k, value: v });
-                      walk(v, path + '.' + k);
-                    }
-                  };
-                  walk(data, '$');
-                  return { error: null, candidates: cands.slice(0, 30) };
-                } catch (e) {
-                  return { error: String((e && e.message) || e), candidates: [] };
-                }
-              })()`,
-              30_000,
-            );
-            if (res?.error) {
-              throw new OnshapeError('not_supported', `Could not query the live v14 keyboardshortcuts API to resolve an Enclose shortcut (${res.error}) — the Enclose control could not be located. Not guessing.`, undefined, 'Retry from a logged-in tab on the sandbox document, or inspect the Feature toolbar and update the tool.');
-            }
-            const encloseShortcut = res?.candidates?.[0] ?? null;
-            if (!encloseShortcut) {
-              throw new OnshapeError('not_supported', 'Could not locate the Enclose control in the live DOM and the v14 keyboardshortcuts API returned no enclose shortcut — no button/menu item matching /enclose/i was found. Not guessing.', undefined, 'Inspect the Feature toolbar (Enclose button) or take a screenshot to see the expected flow, then update the tool.');
-            }
-            encloseLabel = `v14 shortcut ${encloseShortcut.code}`;
-            await shimAny.pressKey(encloseShortcut.code, keyCharForCode(encloseShortcut.code));
-            await sleep(1500);
+          // 3. wait for the Entities field to render
+          let entitiesReady = false;
+          for (let i = 0; i < 12; i++) {
+            await sleep(600);
+            const found = await shimAny.evaluate<boolean>(`(() => !!document.querySelector('[data-parameter-id="entities"] .os-param-query-list'))()`);
+            if (found) { entitiesReady = true; break; }
+          }
+          if (!entitiesReady) {
+            throw new OnshapeError('not_supported', 'The Enclose dialog opened but no Entities field rendered. Close any stray dialog and retry.', undefined, 'Inspect the open dialog, then update the tool.');
           }
 
-          // 3. select the faces in order (live-DOM resolution by label — never guessed)
-          const selectFace = async (label: string): Promise<string> => {
-            const el = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
-              `(() => {
-                const needle = ${JSON.stringify(label)}.toLowerCase();
-                const items = [...document.querySelectorAll('div.os-list-item[data-id], [role="option"], [role="menuitem"]')];
-                const nameOf = (i) => (i.querySelector('.os-list-item-name')?.textContent || i.textContent || i.getAttribute('aria-label') || '').trim();
-                const exact = items.find(i => nameOf(i).toLowerCase() === needle);
-                const best = exact || items.find(i => nameOf(i).toLowerCase().includes(needle));
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: nameOf(best).slice(0, 80) };
-              })()`,
-            );
-            if (!el || !el.x || !el.y) {
-              throw new OnshapeError('not_supported', `Could not locate face "${label}" in the live DOM — the face-selection UI flow is unreliable in the browser. Not guessing.`, undefined, 'Take a screenshot to confirm the face label as it appears in the UI, then retry.');
+          // 4. set the operation tab (default New is already active)
+          if (operation !== 'New') {
+            const tab = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => {
+              const opts = [...document.querySelectorAll('.os-param-tabs .option')];
+              const t = opts.find(o => (o.textContent || '').trim() === ${JSON.stringify(operation)});
+              if (!t) return null;
+              const r = t.getBoundingClientRect();
+              if (r.width < 5 || r.height < 5) return null;
+              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+            })()`) ?? null;
+            if (!tab) {
+              throw new OnshapeError('not_supported', `Could not find the "${operation}" operation tab in the Enclose dialog.`, undefined, 'Inspect the Enclose dialog operation tabs, then retry.');
             }
-            await shimAny.clickAt(el.x, el.y);
-            await sleep(800);
-            return el.name;
+            await shimAny.clickAt(tab.x, tab.y);
+            await sleep(600);
+          }
+
+          // 5. activate the Entities field, then select each face in the viewport.
+          //    Authority for a successful pick is the Entities entry count growing by one —
+          //    selectFaceAt's post-click pixel check is flaky on already-highlighted faces
+          //    even when the entry lands, so a throw is accepted only if the count grew.
+          const entitiesField = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => {
+            const el = document.querySelector('[data-parameter-id="entities"] .os-param-query-list');
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            if (r.width < 5 || r.height < 5) return null;
+            return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+          })()`) ?? null;
+          if (!entitiesField) {
+            throw new OnshapeError('not_supported', 'The Entities field could not be located — cannot activate face selection.', undefined, 'Inspect the open Enclose dialog.');
+          }
+          await shimAny.clickAt(entitiesField.x, entitiesField.y);
+          await sleep(600);
+
+          const readEntityCount = async (): Promise<number> => {
+            const n = await shimAny.evaluate<number>(`(() => {
+              const wrap = document.querySelector('[data-parameter-id="entities"]');
+              if (!wrap) return -1;
+              return wrap.querySelectorAll('.os-param-selection-list-entry').length;
+            })()`);
+            return typeof n === 'number' ? n : -1;
+          };
+          const readEntityTexts = async (): Promise<string[]> => {
+            const texts = await shimAny.evaluate<string[]>(`(() => {
+              const wrap = document.querySelector('[data-parameter-id="entities"]');
+              if (!wrap) return [];
+              return [...wrap.querySelectorAll('.os-param-selection-list-entry')].map((e) => (e.textContent || '').trim());
+            })()`);
+            return Array.isArray(texts) ? texts : [];
           };
 
-          const selectedFaces: string[] = [];
-          for (const label of faces) selectedFaces.push(await selectFace(label));
-
-          // 4. COMMIT via the checkmark/OK control (never guessed)
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-              `(() => {
-                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-              })()`,
-            );
+          const selectedFaces: Array<{ x: number; y: number; attempts: number }> = [];
+          for (const face of faces) {
+            const beforeCount = await readEntityCount();
+            if (beforeCount < 0) {
+              throw new OnshapeError('not_supported', 'The Entities field disappeared while selecting faces — the dialog may have closed. Not committing.', undefined, 'Reopen Enclose and retry.');
+            }
+            let selectError: unknown = null;
+            let selectResult: { x: number; y: number; attempts: number } | null = null;
+            try {
+              const r = await selectFaceAt(shimAny, face.x, face.y, { maxAttempts: 6, searchRadiusPx: 22 });
+              selectResult = { x: r.x, y: r.y, attempts: r.attempts };
+            } catch (e) {
+              selectError = e;
+            }
+            // Poll for the Entities count to grow by exactly one (entry can land
+            // a beat after the click, and after a flaky post-click pixel check).
+            let afterCount = beforeCount;
+            for (let i = 0; i < 8; i++) {
+              await sleep(500);
+              afterCount = await readEntityCount();
+              if (afterCount === beforeCount + 1) break;
+              if (afterCount > beforeCount + 1) break;
+            }
+            if (afterCount !== beforeCount + 1) {
+              await cancelOpenDialog(shimAny).catch(() => {});
+              if (selectError) throw selectError;
+              throw new OnshapeError('not_supported', `Face at (${face.x}, ${face.y}) was clicked (verified highlight) but the Entities list did not gain an entry (before: ${beforeCount}, after: ${afterCount}). Not committing a partial selection.`, undefined, 'Take a fresh take_screenshot and retry with a point visibly ON the face.');
+            }
+            // A click can grow the Entities list by selecting the whole Part or a
+            // datum plane instead of a face (verified live: viewport clicks on
+            // outer faces / empty space pick "Part 1" / "Right plane"). Enclose
+            // needs faces — a Part/plane entry cannot form a closed loop and
+            // commits red, so reject it here instead of committing.
+            const entryTexts = await readEntityTexts();
+            const newEntry = entryTexts[entryTexts.length - 1] ?? '';
+            if (!/face/i.test(newEntry)) {
+              await cancelOpenDialog(shimAny).catch(() => {});
+              throw new OnshapeError('not_supported', `Click at (${face.x}, ${face.y}) added "${newEntry || '(unknown entry)'}" to the Enclose Entities list, not a face. Enclose needs a closed loop of faces — a part/plane pick cannot build. Not committing.`, undefined, 'Retry with a point visibly ON a face of the hollow part (e.g. the inner bottom face seen through the shell opening).');
+            }
+            selectedFaces.push(selectResult ?? { x: face.x, y: face.y, attempts: 1 });
           }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the OK/checkmark commit control — the Enclose flow may not have completed or the dialog uses an unsupported commit control. Cancel any active dialog in the UI before retrying.');
+
+          // 6. set Keep tools when requested
+          if (keepTools !== undefined) {
+            const state = await shimAny.evaluate<{ checked: boolean; x: number; y: number } | null>(`(() => {
+              const wrap = document.querySelector('[data-parameter-id="keepTools"]');
+              const input = wrap?.querySelector('input[type="checkbox"]');
+              const label = wrap?.querySelector('label.os-param-checkbox');
+              const target = label || input;
+              if (!target) return null;
+              const r = target.getBoundingClientRect();
+              if (r.width < 5 || r.height < 5) return null;
+              return { checked: !!(input && input.checked), x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+            })()`) ?? null;
+            if (!state) {
+              throw new OnshapeError('not_supported', 'Could not locate the "Keep tools" checkbox in the Enclose dialog.', undefined, 'Inspect the Enclose dialog, then retry.');
+            }
+            if (state.checked !== keepTools) {
+              await shimAny.clickAt(state.x, state.y);
+              await sleep(500);
+            }
           }
 
-          // 5b. COMMIT — click the checkmark, which closes the dialog and commits the feature; verify the dialog actually closes (never trust the preview-state tree diff alone)
+          // 7. commit OK and verify the dialog actually closes
+          const okPos = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => {
+            const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
+            if (!use) return null;
+            let el = use;
+            while (el && el.tagName !== 'BODY') {
+              if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
+              el = el.parentElement;
+            }
+            if (!el || el.tagName === 'BODY') return null;
+            const r = el.getBoundingClientRect();
+            if (r.width < 5) return null;
+            return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+          })()`) ?? null;
+          if (!okPos || !okPos.x || !okPos.y) {
+            throw new OnshapeError('not_supported', 'Could not find the OK/checkmark commit control in the Enclose dialog. Cancel any active dialog in the UI before retrying.');
+          }
+          await sleep(800);
           await shimAny.clickAt(okPos.x, okPos.y);
           let closed = await waitForDialogClosed(shimAny);
           if (!closed) {
-            // retry once — a first click may have landed before the button was enabled
             await shimAny.clickAt(okPos.x, okPos.y);
             closed = await waitForDialogClosed(shimAny);
           }
           if (!closed) {
             await cancelOpenDialog(shimAny);
-            throw new OnshapeError('not_supported', 'The enclose committed but the dialog did not close after the OK click — the commit is NOT verified.', undefined, 'Inspect the dialog state; if the Enclose dialog needs a different commit control, update the tool.');
+            throw new OnshapeError('not_supported', 'The Enclose dialog did not close after the OK click — the commit is NOT verified.', undefined, 'Inspect the dialog state; if the Enclose dialog needs a different commit control, update the tool.');
           }
 
-          // 5. verify a new feature appeared in the feature tree
+          // 8. verify a new feature appeared and is not in red/error state
           const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
           if (newFeatures.length === 0) {
-            throw new OnshapeError('not_supported', `Enclose committed but the feature tree shows no new feature (before: ${before.length}) — verification is not observable from the browser. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the Enclose dialog needs a different commit control, update the tool.');
+            throw new OnshapeError('not_supported', `Enclose committed but the feature tree shows no new feature (before: ${before.length}) — verification is not observable from the browser.`, undefined, 'Inspect the feature tree; if the Enclose dialog needs a different commit control, update the tool.');
           }
           await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Enclose');
 
-          return { newFeatures, encloseLabel, selectedFaces };
+          return { newFeatures, encloseLabel, operation, selectedFaces };
         }, { kind: 'write' });
 
-        const shot = await shimAny.captureScreenshot().catch(() => null);
-        const content: Array<{ type: 'image'; data: string; mimeType: 'image/png' } | { type: 'text'; text: string }> = [];
-        if (shot) content.push({ type: 'image', data: shot.base64, mimeType: 'image/png' });
-        content.push({
-          type: 'text',
-          text: `enclose: ${applied.selectedFaces.join(', ')} (via Enclose control "${applied.encloseLabel}") — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')}${shot ? ' (screenshot provided).' : ' — screenshot unavailable.'}`,
-        });
-        return { content };
+        return {
+          content: [{
+            type: 'text',
+            text: `enclose (${applied.operation}): ${applied.selectedFaces.length} face(s) selected via Enclose control "${applied.encloseLabel}" at ${applied.selectedFaces.map((f) => `(${f.x}, ${f.y})`).join(', ')} — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (green, dialog closed).`,
+          }],
+        };
       },
     },
 
@@ -3820,52 +3942,43 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
     },
     {
       name: 'create_wrap',
-      description: 'Wrap a face/entity around a cylinder or cone surface.',
+      description:
+        'Wrap a source face of the current Part Studio onto a target face via CDP — drives the real "Wrap" dialog (does not create a sketch). ' +
+        'Flow: snapshot the feature tree → activate Wrap via the Search tools palette → optionally set the result type (Solid/Surface/Split) → activate the Tools field and pick the source face in the 3D viewport (selectFaceAt, hover-verified), verifying the Tools field lists a Face of … → activate the Target field and pick the target face in the viewport the same way, verifying the Target field lists a Face of … → commit OK (only when enabled) → verify the dialog closed, a new feature appeared in the tree, and it is not in red/error state. ' +
+        'The target face must be a curved (cylindrical/conical/spherical/toroidal) face — planar target faces are rejected by the dialog and an OK commit with an empty Target commits a red/error feature. The source face is typically a planar face of another body. ' +
+        'sourceFaceX/sourceFaceY and targetFaceX/targetFaceY are viewport-pixel positions in the CURRENT (default) view — take a FRESH screenshot first; no zooming/panning between the screenshot and the call. ' +
+        'Side effect on the current Part Studio on success — a Wrap feature is created (default result type is the dialog default, currently Surface). ' +
+        'Best-effort: if the palette, a face pick, a field verification or the OK commit cannot be verified, the tool cancels the dialog (unless OK was clicked) and reports not_supported instead of committing an unverified wrap.',
       inputSchema: {
         type: 'object',
         properties: {
-          faceLabel: {
+          sourceFaceX: { type: 'number', description: 'Viewport-pixel X of the source face to wrap (in the Tools field) — from a FRESH screenshot in the default view. Required.' },
+          sourceFaceY: { type: 'number', description: 'Viewport-pixel Y of the source face to wrap (in the Tools field) — from a FRESH screenshot in the default view. Required.' },
+          targetFaceX: { type: 'number', description: 'Viewport-pixel X of the target face — must be a curved (cylindrical/conical/spherical/toroidal) face, from a FRESH screenshot in the default view. Required.' },
+          targetFaceY: { type: 'number', description: 'Viewport-pixel Y of the target face — must be a curved face, from a FRESH screenshot in the default view. Required.' },
+          resultType: {
             type: 'string',
-            description: 'Label of the face/entity to wrap (required). Resolved from the live DOM by label — never guessed.',
-          },
-          axis: {
-            type: 'string',
-            enum: ['x', 'y', 'z'],
-            description: 'Axis to wrap around (x/y/z). The axis control is resolved from the live DOM — never guessed. Defaults to "x".',
+            enum: ['solid', 'surface', 'split'],
+            description: 'Optional result type — "solid" (SOLID), "surface" (SURFACE) or "split" (IMPRINT). When omitted, the dialog default is left untouched and reported.',
           },
         },
-        required: ['faceLabel'],
+        required: ['sourceFaceX', 'sourceFaceY', 'targetFaceX', 'targetFaceY'],
       },
       handler: async (args) => {
-        const faceLabel = asString(args.faceLabel, 'faceLabel');
-        const axisRaw = args.axis !== undefined ? asString(args.axis, 'axis') : undefined;
-        const axis = axisRaw ?? 'x';
-        if (!['x', 'y', 'z'].includes(axis)) {
-          throw new OnshapeError('validation', `Unsupported axis "${axis}"`, undefined, 'Only x/y/z is supported — pick the axis to wrap around.');
+        const sourceFaceX = asNumber(args.sourceFaceX, 'sourceFaceX');
+        const sourceFaceY = asNumber(args.sourceFaceY, 'sourceFaceY');
+        const targetFaceX = asNumber(args.targetFaceX, 'targetFaceX');
+        const targetFaceY = asNumber(args.targetFaceY, 'targetFaceY');
+        const resultTypeRaw = args.resultType !== undefined ? asString(args.resultType, 'resultType') : undefined;
+        const resultTypeMap: Record<string, string> = { solid: 'SOLID', surface: 'SURFACE', split: 'IMPRINT' };
+        const resultTypeEnum = resultTypeRaw ? resultTypeMap[resultTypeRaw] : undefined;
+        if (resultTypeRaw && !resultTypeEnum) {
+          throw new OnshapeError('validation', `Unsupported resultType "${resultTypeRaw}"`, undefined, 'Only "solid", "surface" or "split" is supported.');
         }
-
-        // 0. verify the face/entity exists — resolved from the live DOM by label (never guessed)
-        const target = await shimAny.evaluate<{ name: string | null; x: number; y: number } | null>(
-          `(() => {
-            const needle = ${JSON.stringify(faceLabel)}.toLowerCase();
-            const els = [...document.querySelectorAll('div.os-list-item[data-id], [role="option"], [role="menuitem"], button, [aria-label]')];
-            const el = els.find(el => {
-              const t = [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title')].filter(Boolean).join(' ').trim().toLowerCase();
-              return t.includes(needle);
-            });
-            if (!el) return null;
-            const r = el.getBoundingClientRect();
-            if (r.width < 5 || r.height < 5) return null;
-            return { name: ${JSON.stringify(faceLabel)}, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-          })()`,
-        );
-        if (!target || !target.name || !target.x || !target.y) {
-          throw new OnshapeError('not_supported', `Could not resolve face "${faceLabel}" in the live DOM — the face-selection UI flow is unreliable in the browser. Not guessing.`, undefined, 'Take a screenshot to confirm the face label as it appears in the UI, then retry.');
-        }
-        const targetName = target.name;
 
         const applied = await schedule(async () => {
-          // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
+          // 1. snapshot the feature tree BEFORE activation (activating Wrap
+          //    immediately inserts a pending "Wrap N" row).
           const beforeRaw = await shimAny.evaluate<string>(
             `(() => {
               const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
@@ -3874,8 +3987,7 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
               const out = [];
               for (const el of scoped) {
                 const id = el.dataset.id;
-                if (!id) continue;
-                if (id.endsWith('_node_id')) continue;
+                if (!id || id.endsWith('_node_id')) continue;
                 const name = (el.querySelector('.os-list-item-name')?.textContent || '').trim() || (el.textContent || '').trim().slice(0, 80);
                 if (!name || /^Parts/.test(name)) continue;
                 out.push({ id, name });
@@ -3886,123 +3998,150 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           let before: Array<{ id: string; name: string }> = [];
           try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
 
-          // 2. click the target (face/entity) to focus it (coords resolved from the live DOM)
-          await shimAny.clickAt(target.x, target.y);
-          await sleep(1000);
-
-          // 3. resolve + click the Wrap control (never guessed)
-          const wrap = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /wrap/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!wrap || !wrap.x || !wrap.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Wrap control — no button/menu item matching /wrap/i found in the live DOM. Not guessing.', undefined, 'Inspect the open body/feature tab (wrap toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
-          }
-          await shimAny.clickAt(wrap.x, wrap.y);
-          await sleep(1200);
-
-          // 4. select the axis control (best-effort, never guessed)
-          const axisControl = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const needle = ${JSON.stringify(axis)};
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="radio"], label, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const re = new RegExp('(^|[^a-z0-9])' + needle + '([^a-z0-9]|$)', 'i');
-              const named = els.filter(el => { const h = hay(el); return h.length <= 60 && re.test(h); });
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!axisControl || !axisControl.x || !axisControl.y) {
-            throw new OnshapeError('not_supported', `Could not locate an axis control for "${axis}" in the live DOM — the Wrap dialog may not expose the axis in the browser. Not committing an unverified axis.`, undefined, 'Inspect the open wrap dialog — the axis control may be a button/radio the browser cannot resolve — then update the tool.');
-          }
-          await shimAny.clickAt(axisControl.x, axisControl.y);
-          await sleep(600);
-
-          // 5. commit OK
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-              `(() => {
-                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-              })()`,
+          let okClicked = false;
+          try {
+            // 2. activate Wrap via the Search tools palette (never toolbar-icon label matching).
+            const wrapLabel = await activateToolViaSearch(shimAny, 'Wrap', 'wrap');
+            const dialogReady = await shimAny.evaluate<boolean>(
+              `(() => { const d = [...document.querySelectorAll('.ns-dialog-panel, [role="dialog"]')].filter(x => x.getBoundingClientRect().width > 50)[0]; return !!d && !!d.querySelector('[data-parameter-id="source"]') && !!d.querySelector('[data-parameter-id="destination"]'); })()`,
             );
-          }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the OK button — the wrap flow may not have completed. Cancel any active dialog in the UI before retrying.');
-          }
+            if (!dialogReady) throw new OnshapeError('not_supported', 'Search tools activated "Wrap" but no Wrap dialog with source/destination fields opened. Not continuing unverified.', undefined, 'Inspect the open tab and retry.');
 
-          // 6. verify the feature tree shows a new feature
-          const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
-          if (newFeatures.length === 0) {
-            throw new OnshapeError('not_supported', `Wrap committed but the feature tree shows no new feature (before: ${before.length}) — the wrap may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the wrap dialog needs a different commit control, update the tool.');
+            // 3. result type (only when requested; otherwise leave the dialog default).
+            let resultTypeLabel = '';
+            if (resultTypeEnum) {
+              const optPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+                `(() => { const el = [...document.querySelectorAll('.ns-dialog-panel [data-parameter-id="resultType"] .option')].find(e => e.getAttribute('data-enum-param-value') === ${JSON.stringify(resultTypeEnum)}); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+              ) ?? null;
+              if (!optPos || !optPos.x || !optPos.y) throw new OnshapeError('not_supported', `Could not locate the result-type option "${resultTypeEnum}" in the Wrap dialog. Not guessing.`, undefined, 'Inspect the open Wrap dialog.');
+              await shimAny.clickAt(optPos.x, optPos.y);
+              await sleep(800);
+              const active = await shimAny.evaluate<string | null>(
+                `(() => { const el = document.querySelector('.ns-dialog-panel [data-parameter-id="resultType"] .option.os-active'); return el ? el.getAttribute('data-enum-param-value') : null; })()`,
+              );
+              if (active !== resultTypeEnum) throw new OnshapeError('not_supported', `Wrap result type reads "${active ?? '(none)'}" after selecting "${resultTypeEnum}" — not committing an unverified result type.`, undefined, 'Inspect the open Wrap dialog.');
+              resultTypeLabel = resultTypeEnum;
+            } else {
+              const active = await shimAny.evaluate<string | null>(
+                `(() => { const el = document.querySelector('.ns-dialog-panel [data-parameter-id="resultType"] .option.os-active'); return el ? el.getAttribute('data-enum-param-value') : null; })()`,
+              );
+              resultTypeLabel = active ?? '(dialog default)';
+            }
+
+            // 4. pick a face for one query-list field: activate the field, then
+            //    selectFaceAt in the viewport and verify the field lists a face.
+            const pickFace = async (paramId: string, fieldName: string, x: number, y: number) => {
+              const fieldPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+                `(() => { const el = document.querySelector('.ns-dialog-panel [data-parameter-id="${paramId}"] .os-param-query-list'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+              ) ?? null;
+              if (!fieldPos || !fieldPos.x || !fieldPos.y) throw new OnshapeError('not_supported', `Could not locate the Wrap "${fieldName}" field. Not guessing.`, undefined, 'Inspect the open Wrap dialog.');
+              await shimAny.clickAt(fieldPos.x, fieldPos.y);
+              await sleep(600);
+              const pick = await selectFaceAt(shimAny, x, y, { maxAttempts: 6, searchRadiusPx: 22 });
+              let entry = '';
+              for (let i = 0; i < 10; i++) {
+                await sleep(700);
+                const v = await shimAny.evaluate<string | null>(
+                  `(() => { const el = document.querySelector('.ns-dialog-panel [data-parameter-id="${paramId}"] .os-param-query-list-entry-text'); return el ? el.textContent.trim() : null; })()`,
+                );
+                if (v) { entry = v; break; }
+              }
+              if (!entry || !/face/i.test(entry)) {
+                throw new OnshapeError('not_supported', `Face picked at (${pick.x}, ${pick.y}) but the Wrap "${fieldName}" field reads "${entry || '(empty)'}" — the selection did not register. Not committing.`, undefined, 'Retry with a point visibly ON the face in the default view. For Target, the face must be curved (cylindrical/conical/spherical/toroidal).');
+              }
+              return { entry, pickedAt: { x: pick.x, y: pick.y } };
+            };
+
+            const sourcePick = await pickFace('source', 'Tools', sourceFaceX, sourceFaceY);
+            const targetPick = await pickFace('destination', 'Target', targetFaceX, targetFaceY);
+
+            // 5. commit OK — only when enabled.
+            const okState = await shimAny.evaluate<{ x: number; y: number; disabled: boolean } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel .ns-dialog-button-ok'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), disabled: el.classList.contains('disabled') || el.hasAttribute('disabled') }; })()`,
+            ) ?? null;
+            if (!okState) throw new OnshapeError('not_supported', 'Could not find the OK button in the Wrap dialog. Cancel any active dialog before retrying.');
+            if (okState.disabled) throw new OnshapeError('not_supported', 'OK is disabled in the Wrap dialog — the Tools/Target picks are not ready to commit. Not committing.', undefined, 'Inspect the open Wrap dialog (Tools / Target) and retry.');
+            okClicked = true;
+            await shimAny.clickAt(okState.x, okState.y);
+            let closed = await waitForDialogClosed(shimAny);
+            if (!closed) {
+              await shimAny.clickAt(okState.x, okState.y);
+              closed = await waitForDialogClosed(shimAny);
+            }
+            if (!closed) throw new OnshapeError('not_supported', 'Clicked OK but the Wrap dialog did not close — the wrap may not have committed. Inspect the dialog before retrying.');
+
+            // 6. verify a new feature appeared and is green.
+            const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
+            if (newFeatures.length === 0) {
+              throw new OnshapeError('not_supported', `Wrap committed but the feature tree shows no new feature (before: ${before.length}) — the wrap may not have applied.`, undefined, 'Inspect the feature tree before retrying.');
+            }
+            await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Wrap');
+            return { newFeatures, wrapLabel, resultTypeLabel, sourcePick, targetPick };
+          } catch (e) {
+            // If the Wrap dialog is still open and OK was never clicked, cancel
+            // it so the pending "Wrap N" row does not linger. NEVER cancel after OK.
+            if (!okClicked) {
+              const stillOpen = await shimAny.evaluate<boolean>(
+                `(() => [...document.querySelectorAll('.ns-dialog-panel, [role="dialog"]')].some(d => d.getBoundingClientRect().width > 50 && d.querySelector('[data-parameter-id="source"]')))()`,
+              ).catch(() => false);
+              if (stillOpen) await cancelOpenDialog(shimAny).catch(() => {});
+            }
+            throw e;
           }
-          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Wrap');
-          return { newFeatures, wrapLabel: wrap.label, axisLabel: axisControl.label };
         }, { kind: 'write' });
 
-        const shot = await shimAny.captureScreenshot().catch(() => null);
-        const content: Array<{ type: 'image'; data: string; mimeType: 'image/png' } | { type: 'text'; text: string }> = [];
-        if (shot) content.push({ type: 'image', data: shot.base64, mimeType: 'image/png' });
-        content.push({
-          type: 'text',
-          text: `wrap: face "${targetName}" — ${axis} axis wrap (via Wrap control "${applied.wrapLabel}", axis "${applied.axisLabel}") — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')}${shot ? ' (screenshot provided).' : ' — screenshot unavailable.'}`,
-        });
-        return { content };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `wrap: source "${applied.sourcePick.entry}" picked at (${applied.sourcePick.pickedAt.x}, ${applied.sourcePick.pickedAt.y}) → target "${applied.targetPick.entry}" picked at (${applied.targetPick.pickedAt.x}, ${applied.targetPick.pickedAt.y}) (via Wrap control "${applied.wrapLabel}", result type ${applied.resultTypeLabel}) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} — dialog closed and feature green.`,
+            },
+          ],
+        };
       },
     },
     {
       name: 'create_split',
-      description: 'Split a part or face along a profile/plane — trims at face boundaries.',
+      description:
+        'Split a part in the current Part Studio along a datum plane (or other splitting entity) via CDP. ' +
+        'Flow: activate Split via the "Search tools" palette → pick a face of the target solid in the viewport (targetX/targetY, verified face selection) → pick the splitting entity (profileOrEntity, e.g. a datum plane label such as "Front") from the feature tree → set Trim to face boundaries (useTrimmed) → commit OK → verify a new Split feature appears in the tree and is not red. ' +
+        'The Split control is an icon-only toolbar entry, so it is resolved through the Search tools palette, never by toolbar label. ' +
+        'Best-effort: targetX/targetY are viewport pixels in the current (default) view — a point visibly ON the target solid is required. If the dialog, the face pick, the entity label, the trim checkbox, or the OK commit cannot be verified, the tool reports not_supported and does NOT commit. Side effect on the current Part Studio on success.',
       inputSchema: {
         type: 'object',
         properties: {
           profileOrEntity: {
             type: 'string',
-            description: 'Label of the curve/plane to split along (required). Resolved from the live DOM by label — never guessed.',
+            description: 'Label of the entity to split with (required) — a datum plane as it appears in the feature tree, e.g. "Front", "Top", "Right", or a custom datum plane name. Resolved from the live feature tree by label — never guessed.',
+          },
+          targetX: {
+            type: 'number',
+            description: 'Viewport-pixel X of a face on the solid to split (required, current default view). Picking a face of the solid registers the whole part as the Split target.',
+          },
+          targetY: {
+            type: 'number',
+            description: 'Viewport-pixel Y of a face on the solid to split (required, current default view).',
+          },
+          splitType: {
+            type: 'string',
+            enum: ['Part', 'Face'],
+            description: 'Split mode (default "Part"): "Part" splits whole parts, "Face" splits individual faces. Set only when the dialog shows a different active mode.',
           },
           trimToFaceBoundaries: {
             type: 'boolean',
-            description: 'Whether to trim the split result to face boundaries (default true). Best-effort: applied to the live checkbox/toggle if one is found — never guessed; if no matching checkbox is found, the option is left unchanged and reported as such.',
+            description: 'Whether to trim the split result to face boundaries (default true). Applied to the dialog useTrimmed checkbox and verified by read-back.',
           },
         },
-        required: ['profileOrEntity'],
+        required: ['profileOrEntity', 'targetX', 'targetY'],
       },
       handler: async (args) => {
         const profileOrEntity = asString(args.profileOrEntity, 'profileOrEntity');
+        const targetX = asNumber(args.targetX, 'targetX');
+        const targetY = asNumber(args.targetY, 'targetY');
+        const splitType = args.splitType === undefined ? undefined : asString(args.splitType, 'splitType');
+        if (splitType !== undefined && splitType !== 'Part' && splitType !== 'Face') {
+          throw new OnshapeError('validation', `Unsupported splitType "${splitType}"`, undefined, 'Use "Part" or "Face".');
+        }
         const trimToFaceBoundaries = args.trimToFaceBoundaries === undefined ? true : asBool(args.trimToFaceBoundaries, 'trimToFaceBoundaries');
 
         const applied = await schedule(async () => {
@@ -4027,201 +4166,185 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           let before: Array<{ id: string; name: string }> = [];
           try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
 
-          // 2. find the Split control — DOM probe, never guessed
-          const split = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /split/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!split || !split.x || !split.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Split control in the live DOM — no button/menu item matching /split/i found in the Feature toolbar. Not guessing.', undefined, 'Inspect the Feature toolbar (Split icon) or take a screenshot to see the expected flow, then update the tool.');
-          }
-          await shimAny.clickAt(split.x, split.y);
-          await sleep(1500);
+          let okClicked = false;
+          try {
+            // 2. activate Split via the Search tools palette (icon-only toolbar entry — never label-matched)
+            const splitLabel = await activateToolViaSearch(shimAny, 'Split', 'Split');
 
-          // 3. select the profile/curve/plane by label (live-DOM resolution by label — never guessed)
-          const selected = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
-            `(() => {
-              const needle = ${JSON.stringify(profileOrEntity)}.toLowerCase();
-              const items = [...document.querySelectorAll('div.os-list-item[data-id]')];
-              const nameOf = (i) => (i.querySelector('.os-list-item-name')?.textContent || '').trim() || (i.textContent || '').trim();
-              const exact = items.find(i => nameOf(i).toLowerCase() === needle);
-              const best = exact || items.find(i => nameOf(i).toLowerCase().includes(needle));
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: nameOf(best).slice(0, 80) };
-            })()`,
-          );
-          if (!selected || !selected.x || !selected.y) {
-            throw new OnshapeError('not_supported', `Could not locate profile/entity "${profileOrEntity}" in the live DOM — the profile/plane-selection UI flow is unreliable in the browser. Not guessing.`, undefined, 'Take a screenshot to confirm the profile/plane label as it appears in the feature tree, then retry.');
-          }
-          await shimAny.clickAt(selected.x, selected.y);
-          await sleep(800);
-
-          // 4. best-effort apply the trim-to-face-boundaries option (live checkbox/toggle — never guessed)
-          const trim = await shimAny.evaluate<{ found: boolean; checked: boolean; toggled: boolean; label: string } | undefined>(
-            `(() => {
-              const els = [...document.querySelectorAll('input[type="checkbox"], [role="checkbox"], [role="switch"]')];
-              const labelOf = (el) => {
-                const parts = [];
-                const id = el.id;
-                if (id) {
-                  const lab = document.querySelector('label[for="' + CSS.escape(id) + '"]');
-                  if (lab) parts.push(lab.textContent);
-                }
-                const wrap = el.closest('label');
-                if (wrap) parts.push(wrap.textContent);
-                parts.push(el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('name'));
-                const labelledBy = el.getAttribute('aria-labelledby');
-                if (labelledBy) {
-                  const ref = document.getElementById(labelledBy);
-                  if (ref) parts.push(ref.textContent);
-                }
-                return parts.filter(Boolean).join(' ').trim().toLowerCase();
-              };
-              const isChecked = (el) => el.type === 'checkbox' ? !!el.checked : el.getAttribute('aria-checked') === 'true';
-              const best = els.find(el => /trim|face.?bound/.test(labelOf(el)));
-              if (!best) return { found: false, checked: false, toggled: false, label: '' };
-              const was = isChecked(best);
-              let toggled = false;
-              if (was !== ${JSON.stringify(trimToFaceBoundaries)}) {
-                best.click();
-                toggled = true;
-              }
-              const after = isChecked(best);
-              return { found: true, checked: after, toggled, label: labelOf(best).slice(0, 80) };
-            })()`,
-          );
-
-          // 5. COMMIT via the checkmark/OK control (never guessed)
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const rect = el.getBoundingClientRect();
-              if (rect.width < 5) return null;
-              return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
-            })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-              `(() => {
-                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-              })()`,
+            const dialogOpen = await shimAny.evaluate<boolean>(
+              `(() => [...document.querySelectorAll('.ns-dialog-panel, [role="dialog"]')].some(d => d.getBoundingClientRect().width > 50 && d.querySelector('[data-parameter-id="targets"]')))()`,
             );
-          }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the OK/checkmark commit control — the Split flow may not have completed or the dialog uses an unsupported commit control. Cancel any active dialog in the UI before retrying.');
-          }
+            if (!dialogOpen) throw new OnshapeError('not_supported', 'Split was activated but the Split dialog (targets/tool fields) did not open. Not guessing.');
 
-          // 6b. COMMIT — click the checkmark, which closes the dialog and commits the feature; verify the dialog actually closes (never trust the preview-state tree diff alone)
-          await shimAny.clickAt(okPos.x, okPos.y);
-          let closed = await waitForDialogClosed(shimAny);
-          if (!closed) {
-            // retry once — a first click may have landed before the button was enabled
-            await shimAny.clickAt(okPos.x, okPos.y);
-            closed = await waitForDialogClosed(shimAny);
-          }
-          if (!closed) {
-            await cancelOpenDialog(shimAny);
-            throw new OnshapeError('not_supported', 'The split committed but the dialog did not close after the OK click — the commit is NOT verified.', undefined, 'Inspect the dialog state; if the Split dialog needs a different commit control, update the tool.');
-          }
+            // 3. splitType enum (Part/Face) — only touch it when requested and not already active
+            if (splitType !== undefined) {
+              const enumValue = splitType === 'Part' ? 'PART' : 'FACE';
+              const state = await shimAny.evaluate<{ active: string | null; x: number; y: number } | null>(
+                `(() => {
+                  const d = [...document.querySelectorAll('.ns-dialog-panel')].find(x => x.getBoundingClientRect().width > 50);
+                  if (!d) return null;
+                  const opts = [...d.querySelectorAll('[data-parameter-id="splitType"] .option')];
+                  const active = opts.find(o => o.classList.contains('os-active'));
+                  const want = opts.find(o => o.getAttribute('data-enum-param-value') === ${JSON.stringify(enumValue)});
+                  if (!want) return null;
+                  const r = want.getBoundingClientRect();
+                  return { active: active?.getAttribute('data-enum-param-value') ?? null, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+                })()`,
+              );
+              if (!state) throw new OnshapeError('not_supported', `Could not locate the Split dialog splitType option "${splitType}". Not committing.`);
+              if (state.active !== enumValue) {
+                await shimAny.clickAt(state.x, state.y);
+                await sleep(600);
+                const after = await shimAny.evaluate<string | null>(
+                  `(() => [...document.querySelectorAll('.ns-dialog-panel [data-parameter-id="splitType"] .option.os-active')][0]?.getAttribute('data-enum-param-value') ?? null)()`,
+                );
+                if (after !== enumValue) throw new OnshapeError('not_supported', `Split splitType reads "${after ?? '(none)'}" after selecting "${splitType}" — not committing an unverified mode.`);
+              }
+            }
 
-          // 6. verify a new feature appeared in the feature tree
-          const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
-          if (newFeatures.length === 0) {
-            throw new OnshapeError('not_supported', `Split committed but the feature tree shows no new feature (before: ${before.length}) — verification is not observable from the browser. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the Split dialog needs a different commit control, update the tool.');
-          }
-          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Split');
+            // 4. target: focus the targets field, then pick a face of the solid in the viewport.
+            //    A face pick registers the whole part ("Part 1") as the target for splitType=Part.
+            const fieldPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel [data-parameter-id="targets"] .os-param-query-list'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+            ) ?? null;
+            if (!fieldPos || !fieldPos.x || !fieldPos.y) throw new OnshapeError('not_supported', 'Could not locate the Split "targets" field. Not guessing.');
+            await shimAny.clickAt(fieldPos.x, fieldPos.y);
+            await sleep(500);
+            const pick = await selectFaceAt(shimAny, targetX, targetY, { maxAttempts: 6, searchRadiusPx: 22 });
+            let targetEntry = '';
+            for (let i = 0; i < 10; i++) {
+              await sleep(700);
+              const v = await shimAny.evaluate<string | null>(
+                `(() => { const f = document.querySelector('.ns-dialog-panel [data-parameter-id="targets"] .os-param-query-list'); if (!f) return null; const t = (f.innerText || '').replace(/\\s+/g, ' ').trim(); return /Parts, surfaces/.test(t) ? (t.replace('Parts, surfaces, or curves to split', '').trim() || null) : t; })()`,
+              );
+              if (v && /part|face|surface/i.test(v)) { targetEntry = v; break; }
+            }
+            if (!targetEntry) {
+              throw new OnshapeError('not_supported', `Face picked at (${pick.x}, ${pick.y}) but the Split "targets" field shows no entry — the pick did not register a target. Not committing.`, undefined, 'Retry with a point visibly ON the solid in the default view.');
+            }
 
-          return { newFeatures, splitLabel: split.label, selectedProfile: selected.name, trim };
+            // 5. splitting entity: focus the tool field, then click the entity row in the feature tree.
+            const toolPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel [data-parameter-id="tool"] .os-param-query-list'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+            ) ?? null;
+            if (!toolPos || !toolPos.x || !toolPos.y) throw new OnshapeError('not_supported', 'Could not locate the Split "tool" (entity to split with) field. Not guessing.');
+            await shimAny.clickAt(toolPos.x, toolPos.y);
+            await sleep(500);
+            const row = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
+              `(() => { const needle = ${JSON.stringify(profileOrEntity)}.trim().toLowerCase(); const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(e => (e.querySelector('.os-list-item-name')?.textContent || '').trim().toLowerCase() === needle); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width * 0.4), y: Math.round(r.y + r.height / 2), name: (el.querySelector('.os-list-item-name')?.textContent || '').trim() }; })()`,
+            );
+            if (!row || !row.x || !row.y) throw new OnshapeError('not_supported', `Splitting entity "${profileOrEntity}" not found in the feature tree by exact label. Not guessing.`, undefined, 'Check the entity label with get_features and retry.');
+            await shimAny.clickAt(row.x, row.y);
+            let toolEntry = '';
+            for (let i = 0; i < 10; i++) {
+              await sleep(700);
+              const v = await shimAny.evaluate<string | null>(
+                `(() => { const f = document.querySelector('.ns-dialog-panel [data-parameter-id="tool"] .os-param-query-list'); if (!f) return null; const t = (f.innerText || '').replace(/\\s+/g, ' ').trim(); return /Entity to split with/.test(t) ? (t.replace('Entity to split with', '').trim() || null) : t; })()`,
+              );
+              if (v && v.toLowerCase().includes(profileOrEntity.trim().toLowerCase())) { toolEntry = v; break; }
+              if (v) toolEntry = v;
+            }
+            if (!toolEntry || !toolEntry.toLowerCase().includes(profileOrEntity.trim().toLowerCase())) {
+              throw new OnshapeError('not_supported', `Tree row "${row.name}" clicked but the Split "tool" field reads "${toolEntry || '(empty)'}" — the entity did not register. Not committing.`);
+            }
+
+            // 6. Trim to face boundaries (useTrimmed checkbox) — read data-parameter-value, click the label if needed, verify.
+            const readTrim = () => shimAny.evaluate<string | null>(
+              `(() => document.querySelector('.ns-dialog-panel [data-parameter-id="useTrimmed"] input.os-param-checkbox-input')?.getAttribute('data-parameter-value') ?? null)()`,
+            );
+            const beforeTrim = await readTrim();
+            if (beforeTrim === null) throw new OnshapeError('not_supported', 'Could not find the Split "Trim to face boundaries" (useTrimmed) checkbox. Not committing.');
+            if ((beforeTrim === 'true') !== trimToFaceBoundaries) {
+              const labelPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+                `(() => { const inp = document.querySelector('.ns-dialog-panel [data-parameter-id="useTrimmed"] input.os-param-checkbox-input'); const lab = inp?.closest('label'); if (!lab) return null; const r = lab.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width * 0.25), y: Math.round(r.y + r.height / 2) }; })()`,
+              ) ?? null;
+              if (!labelPos || !labelPos.x || !labelPos.y) throw new OnshapeError('not_supported', 'Could not locate the "Trim to face boundaries" checkbox label to toggle. Not committing.');
+              await shimAny.clickAt(labelPos.x, labelPos.y);
+              await sleep(500);
+            }
+            const afterTrim = await readTrim();
+            if (afterTrim === null || (afterTrim === 'true') !== trimToFaceBoundaries) {
+              throw new OnshapeError('not_supported', `Trim to face boundaries reads "${afterTrim ?? '(none)'}" after setting — not committing an unverified option.`);
+            }
+
+            // 7. commit OK — only when enabled.
+            await dismissAlertBubbles(shimAny);
+            const okState = await shimAny.evaluate<{ x: number; y: number; disabled: boolean } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel .ns-dialog-button-ok'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), disabled: el.classList.contains('disabled') || el.hasAttribute('disabled') }; })()`,
+            ) ?? null;
+            if (!okState) throw new OnshapeError('not_supported', 'Could not find the OK button in the Split dialog. Cancel any active dialog before retrying.');
+            if (okState.disabled) throw new OnshapeError('not_supported', 'OK is disabled in the Split dialog — the target/entity picks are not ready to commit. Not committing.', undefined, 'Inspect the open Split dialog and retry.');
+            okClicked = true;
+            await shimAny.clickAt(okState.x, okState.y);
+            let closed = await waitForDialogClosed(shimAny);
+            if (!closed) {
+              await shimAny.clickAt(okState.x, okState.y);
+              closed = await waitForDialogClosed(shimAny);
+            }
+            if (!closed) throw new OnshapeError('not_supported', 'Clicked OK but the Split dialog did not close — the split may not have committed. Inspect the dialog before retrying.');
+
+            // 8. verify a new feature appeared and is green.
+            const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
+            if (newFeatures.length === 0) {
+              throw new OnshapeError('not_supported', `Split committed but the feature tree shows no new feature (before: ${before.length}) — the split may not have applied.`, undefined, 'Inspect the feature tree before retrying.');
+            }
+            await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Split');
+            return { newFeatures, splitLabel, targetEntry, toolEntry, pickedAt: { x: pick.x, y: pick.y }, trim: afterTrim, splitType: splitType ?? '(dialog default)' };
+          } catch (e) {
+            // If the Split dialog is still open and OK was never clicked, cancel it so the pending row does not linger.
+            if (!okClicked) {
+              const stillOpen = await shimAny.evaluate<boolean>(
+                `(() => [...document.querySelectorAll('.ns-dialog-panel, [role="dialog"]')].some(d => d.getBoundingClientRect().width > 50 && d.querySelector('[data-parameter-id="targets"]')))()`,
+              ).catch(() => false);
+              if (stillOpen) await cancelOpenDialog(shimAny).catch(() => {});
+            }
+            throw e;
+          }
         }, { kind: 'write' });
 
-        const shot = await shimAny.captureScreenshot().catch(() => null);
-        const content: Array<{ type: 'image'; data: string; mimeType: 'image/png' } | { type: 'text'; text: string }> = [];
-        if (shot) content.push({ type: 'image', data: shot.base64, mimeType: 'image/png' });
-        const trimText = applied.trim?.found
-          ? `trim-to-face-boundaries: ${applied.trim.checked ? 'on' : 'off'}${applied.trim.toggled ? ' (toggled)' : ' (unchanged)'}`
-          : 'trim-to-face-boundaries: no matching checkbox/toggle found in the live UI (left unchanged)';
-        content.push({
-          type: 'text',
-          text: `split: ${applied.selectedProfile} (via Split control "${applied.splitLabel}") — ${trimText} — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')}${shot ? ' (screenshot provided).' : ' — screenshot unavailable.'}`,
-        });
-        return { content };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `split: target "${applied.targetEntry}" picked at (${applied.pickedAt.x}, ${applied.pickedAt.y}) split with "${applied.toolEntry}" (via Split control "${applied.splitLabel}", splitType ${applied.splitType}, trim to face boundaries ${applied.trim === 'true' ? 'on' : 'off'}) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} — dialog closed and feature green.`,
+            },
+          ],
+        };
       },
     },
     {
       name: 'create_draft',
       description:
-        'Add a draft angle to one or more faces using a neutral plane or parting line. ' +
-        'Flow: validate (face label required, neutral plane/face label required, angle > 0) → verify the face label resolves in the live DOM → find the Draft control (resolved empirically from the live DOM — never guessed) → click it → select the face(s) and the neutral plane/face by label (live DOM — never guessed) → enter the draft angle (typed via insertText into an editable angle field) → commit OK → verify a new feature in the tree → screenshot. ' +
-        'Best-effort: the face/neutral-plane labels, the Draft control and the angle field are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The draft flow does not re-create the part. ' +
-        'Best-effort: if the face/neutral-plane labels cannot be resolved, no Draft control is found, no editable angle field exists, the OK commit cannot be found, or no new feature appears in the tree, the tool reports not_supported and does NOT commit. Side effect on the current Part Studio on success.',
+        'Add a draft angle to a face of the current solid via CDP — drives the real "Draft" dialog (feature-type="draft"). ' +
+        'Flow: snapshot the feature tree → activate "Draft" via the Search tools palette (never toolbar-icon label matching) → verify the draft dialog with its neutralPlane and draftFaces query-lists → activate the Neutral plane field and pick the datum plane by exact feature-tree row (e.g. "Top"), verifying the field lists it → activate the Entities to draft field and pick the face in the 3D viewport (selectFaceAt, hover-verified), verifying the field lists a Face of … → type the draft angle into the angle parameter → reject if the dialog title reports a regen error (e.g. a face parallel to the neutral plane: "Selected faces could not be drafted") → commit OK (only when enabled) → verify the dialog closed, a new feature appeared in the tree, and it is not in red/error state. ' +
+        'faceX/faceY are viewport-pixel positions in the CURRENT (default) view — pick a SIDE face (a face whose normal is not parallel to the neutral plane; the top face of a Top-extruded block cannot be drafted from the Top plane). No zooming/panning between picking the coordinates and the call. ' +
+        'Side effect on the current Part Studio on success — a Draft feature is created. ' +
+        'Best-effort: if the palette, the neutral-plane row, the face pick, the angle field, a regen error, or the OK commit cannot be verified, the tool cancels the dialog (unless OK was clicked) and reports not_supported instead of committing an unverified draft.',
       inputSchema: {
         type: 'object',
         properties: {
-          faceLabel: {
+          faceX: { type: 'number', description: 'Viewport-pixel X of a side face to draft (normal not parallel to the neutral plane) — from the current default view. Required.' },
+          faceY: { type: 'number', description: 'Viewport-pixel Y of the face to draft — from the current default view. Required.' },
+          neutralPlane: {
             type: 'string',
-            description: 'Label of the face(s) to draft (required). Resolved from the live DOM by label — never guessed.',
-          },
-          neutralPlaneOrFace: {
-            type: 'string',
-            description: 'Label of the neutral plane or face for the draft direction (required). Resolved from the live DOM by label — never guessed.',
+            description: 'Datum-plane feature-tree row to use as the neutral plane (e.g. "Top", "Front", "Right"). Default "Top". Picked by exact tree-row match and verified in the dialog.',
           },
           angle: {
             type: 'number',
-            description: 'Draft angle in degrees (must be > 0; e.g. 5, 10). Typed via insertText into the live angle field — only when a field exists; if no editable angle field is found the tool does not guess.',
+            description: 'Draft angle in degrees (must be > 0; e.g. 5, 10). Typed into the dialog angle parameter.',
           },
         },
-        required: ['faceLabel', 'neutralPlaneOrFace', 'angle'],
+        required: ['faceX', 'faceY', 'angle'],
       },
       handler: async (args) => {
-        const faceLabel = asString(args.faceLabel, 'faceLabel');
-        const neutralPlaneOrFace = asString(args.neutralPlaneOrFace, 'neutralPlaneOrFace');
+        const faceX = asNumber(args.faceX, 'faceX');
+        const faceY = asNumber(args.faceY, 'faceY');
+        const neutralPlane = args.neutralPlane === undefined ? 'Top' : asString(args.neutralPlane, 'neutralPlane');
         const angle = asNumber(args.angle, 'angle', { positive: true });
 
-        // 0. verify the face exists — resolved from the live DOM by label (never guessed)
-        const target = await shimAny.evaluate<{ name: string | null; x: number; y: number } | null>(
-          `(() => {
-            const needle = ${JSON.stringify(faceLabel)}.toLowerCase();
-            const els = [...document.querySelectorAll('div.os-list-item[data-id], [role="option"], [role="menuitem"], button, [aria-label]')];
-            const el = els.find(el => {
-              const t = [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title')].filter(Boolean).join(' ').trim().toLowerCase();
-              return t.includes(needle);
-            });
-            if (!el) return null;
-            const r = el.getBoundingClientRect();
-            if (r.width < 5 || r.height < 5) return null;
-            return { name: ${JSON.stringify(faceLabel)}, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-          })()`,
-        );
-        if (!target || !target.name || !target.x || !target.y) {
-          throw new OnshapeError('not_supported', `Could not resolve face "${faceLabel}" in the live DOM — the face-selection UI flow is unreliable in the browser. Not guessing.`, undefined, 'Take a screenshot to confirm the face label as it appears in the UI, or update the tool, then retry.');
-        }
         const applied = await schedule(async () => {
-          // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
+          // 1. snapshot the feature tree BEFORE activation (activating Draft
+          //    immediately inserts a pending "Draft N" row).
           const beforeRaw = await shimAny.evaluate<string>(
             `(() => {
               const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
@@ -4230,8 +4353,7 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
               const out = [];
               for (const el of scoped) {
                 const id = el.dataset.id;
-                if (!id) continue;
-                if (id.endsWith('_node_id')) continue;
+                if (!id || id.endsWith('_node_id')) continue;
                 const name = (el.querySelector('.os-list-item-name')?.textContent || '').trim() || (el.textContent || '').trim().slice(0, 80);
                 if (!name || /^Parts/.test(name)) continue;
                 out.push({ id, name });
@@ -4242,142 +4364,145 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           let before: Array<{ id: string; name: string }> = [];
           try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
 
-          // 2. resolve + click the Draft control (never guessed)
-          const draft = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /draft/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!draft || !draft.x || !draft.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Draft control — no button/menu item matching /draft/i found in the live DOM. Not guessing.', undefined, 'Inspect the open body/feature tab (draft toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
-          }
-          await shimAny.clickAt(draft.x, draft.y);
-          await sleep(1200);
+          const regenError = async (): Promise<string | null> => {
+            const t = await shimAny.evaluate<string | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="draft"] .ns-dialog-title'); return el ? (el.getAttribute('data-bs-original-title') || '') : null; })()`,
+            ).catch(() => null);
+            return t && /did not regenerate/i.test(t) ? t : null;
+          };
+          const entryText = async (pid: string): Promise<string> => {
+            const v = await shimAny.evaluate<string | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="draft"] [data-parameter-id="${pid}"] .os-param-query-list-entry-text'); return el ? el.textContent.trim() : null; })()`,
+            ).catch(() => null);
+            return v ?? '';
+          };
 
-          // 3. select the face(s) by label (live DOM — never guessed)
-          const faceSel = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
-            `(() => {
-              const needle = ${JSON.stringify(faceLabel)}.toLowerCase();
-              const els = [...document.querySelectorAll('div.os-list-item[data-id], [role="option"], [role="menuitem"], button, [aria-label]')];
-              const el = els.find(el => {
-                const t = [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title')].filter(Boolean).join(' ').trim().toLowerCase();
-                return t.includes(needle);
-              });
-              if (!el) return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { name: ${JSON.stringify(faceLabel)}, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!faceSel || !faceSel.x || !faceSel.y) {
-            throw new OnshapeError('not_supported', `Could not locate face "${faceLabel}" in the live DOM after activating the Draft control — the face-selection UI flow is unreliable in the browser. Not guessing.`, undefined, 'Take a screenshot to confirm the face label as it appears in the UI, then retry.');
-          }
-          await shimAny.clickAt(faceSel.x, faceSel.y);
-          await sleep(800);
-
-          // 4. select the neutral plane/face by label (live DOM — never guessed)
-          const planeSel = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
-            `(() => {
-              const needle = ${JSON.stringify(neutralPlaneOrFace)}.toLowerCase();
-              const els = [...document.querySelectorAll('div.os-list-item[data-id], [role="option"], [role="menuitem"], button, [aria-label]')];
-              const el = els.find(el => {
-                const t = [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title')].filter(Boolean).join(' ').trim().toLowerCase();
-                return t.includes(needle);
-              });
-              if (!el) return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { name: ${JSON.stringify(neutralPlaneOrFace)}, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!planeSel || !planeSel.x || !planeSel.y) {
-            throw new OnshapeError('not_supported', `Could not locate neutral plane/face "${neutralPlaneOrFace}" in the live DOM — the neutral plane/face-selection UI flow is unreliable in the browser. Not guessing.`, undefined, 'Take a screenshot to confirm the neutral plane/face label as it appears in the UI, then retry.');
-          }
-          await shimAny.clickAt(planeSel.x, planeSel.y);
-          await sleep(800);
-
-          // 5. find the angle field, clear it, type, verify
-          const angleStr = String(angle);
-          const angleField = await typeIntoQuantityField(shimAny, 'angle|degree|draft|twist|tilt', 'angle', angleStr);
-
-          // 6. commit OK
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-              `(() => {
-                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-              })()`,
+          let okClicked = false;
+          try {
+            // 2. activate Draft via the Search tools palette.
+            const draftLabel = await activateToolViaSearch(shimAny, 'Draft', 'draft');
+            const dialogReady = await shimAny.evaluate<boolean>(
+              `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="draft"]'); return !!d && d.getBoundingClientRect().width > 50 && !!d.querySelector('[data-parameter-id="draftFaces"] .os-param-query-list') && !!d.querySelector('[data-parameter-id="neutralPlane"] .os-param-query-list'); })()`,
             );
-          }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the OK button — the draft flow may not have completed. Cancel any active dialog in the UI before retrying.');
-          }
+            if (!dialogReady) throw new OnshapeError('not_supported', 'Search tools activated "Draft" but no Draft dialog with neutralPlane/draftFaces fields opened. Not continuing unverified.', undefined, 'Inspect the open tab and retry.');
 
-          // 7. verify the feature tree shows a new feature
-          const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
-          if (newFeatures.length === 0) {
-            throw new OnshapeError('not_supported', `Draft committed but the feature tree shows no new feature (before: ${before.length}) — the draft may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the draft dialog needs a different commit control, update the tool.');
+            // 3. neutral plane: activate its field, then click the exact tree row.
+            const planeFieldPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="draft"] [data-parameter-id="neutralPlane"] .os-param-query-list'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+            ) ?? null;
+            if (!planeFieldPos || !planeFieldPos.x || !planeFieldPos.y) throw new OnshapeError('not_supported', 'Could not locate the Draft "Neutral plane" field. Not guessing.', undefined, 'Inspect the open Draft dialog.');
+            await shimAny.clickAt(planeFieldPos.x, planeFieldPos.y);
+            await sleep(600);
+            const planeRow = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => { const els = [...document.querySelectorAll('div.os-list-item[data-id]')]; const el = els.find(e => (e.querySelector('.os-list-item-name')?.textContent || '').trim() === ${JSON.stringify(neutralPlane)}); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+            ) ?? null;
+            if (!planeRow || !planeRow.x || !planeRow.y) throw new OnshapeError('not_supported', `No feature-tree row exactly named "${neutralPlane}" — cannot set the neutral plane. Not guessing.`, undefined, 'Use a datum plane row name as it appears in the tree (e.g. "Top").');
+            await shimAny.clickAt(planeRow.x, planeRow.y);
+            let planeEntry = '';
+            for (let i = 0; i < 10; i++) {
+              await sleep(700);
+              planeEntry = await entryText('neutralPlane');
+              if (planeEntry) break;
+            }
+            if (!planeEntry) throw new OnshapeError('not_supported', `Clicked the "${neutralPlane}" tree row but the Neutral plane field still reads empty — the selection did not register. Not committing.`, undefined, 'Inspect the open Draft dialog (Neutral plane) and retry.');
+
+            // 4. faces: activate the field, pick the face in the viewport.
+            const faceFieldPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="draft"] [data-parameter-id="draftFaces"] .os-param-query-list'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+            ) ?? null;
+            if (!faceFieldPos || !faceFieldPos.x || !faceFieldPos.y) throw new OnshapeError('not_supported', 'Could not locate the Draft "Entities to draft" field. Not guessing.', undefined, 'Inspect the open Draft dialog.');
+            await shimAny.clickAt(faceFieldPos.x, faceFieldPos.y);
+            await sleep(600);
+            const pick = await selectFaceAt(shimAny, faceX, faceY, { maxAttempts: 6, searchRadiusPx: 22 });
+            let faceEntry = '';
+            for (let i = 0; i < 10; i++) {
+              await sleep(700);
+              faceEntry = await entryText('draftFaces');
+              if (faceEntry) break;
+            }
+            if (!faceEntry || !/face/i.test(faceEntry)) {
+              throw new OnshapeError('not_supported', `Face picked at (${pick.x}, ${pick.y}) but the "Entities to draft" field reads "${faceEntry || '(empty)'}" — the selection did not register. Not committing.`, undefined, 'Retry with a point visibly ON a side face in the default view.');
+            }
+
+            // 5. draft angle into the angle parameter.
+            const angleField = await typeIntoQuantityField(shimAny, 'angle|degree|draft', 'angle', String(angle), 'angle');
+
+            // 6. pre-OK regen check — a face parallel to the neutral plane, or an
+            //    un-draftable face, reports "did not regenerate" here.
+            await sleep(1200);
+            const err = await regenError();
+            if (err) throw new OnshapeError('not_supported', `Draft dialog reports a regen error before commit: ${err} — not committing an invalid draft.`, undefined, 'Pick a side face (normal not parallel to the neutral plane) and retry.');
+
+            // 7. commit OK — only when enabled.
+            const okState = await shimAny.evaluate<{ x: number; y: number; disabled: boolean } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="draft"] .ns-dialog-button-ok'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), disabled: el.classList.contains('disabled') || el.hasAttribute('disabled') }; })()`,
+            ) ?? null;
+            if (!okState) throw new OnshapeError('not_supported', 'Could not find the OK button in the Draft dialog. Cancel any active dialog before retrying.');
+            if (okState.disabled) throw new OnshapeError('not_supported', 'OK is disabled in the Draft dialog — the selection is not ready to commit. Not committing.', undefined, 'Inspect the open Draft dialog and retry.');
+            okClicked = true;
+            await shimAny.clickAt(okState.x, okState.y);
+            let closed = await waitForDialogClosed(shimAny);
+            if (!closed) {
+              await shimAny.clickAt(okState.x, okState.y);
+              closed = await waitForDialogClosed(shimAny);
+            }
+            if (!closed) throw new OnshapeError('not_supported', 'Clicked OK but the Draft dialog did not close — the draft may not have committed. Inspect the dialog before retrying.');
+
+            // 8. verify a new feature appeared and is green.
+            const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
+            if (newFeatures.length === 0) {
+              throw new OnshapeError('not_supported', `Draft committed but the feature tree shows no new feature (before: ${before.length}) — the draft may not have applied.`, undefined, 'Inspect the feature tree before retrying.');
+            }
+            await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Draft');
+            return { newFeatures, draftLabel, planeEntry, faceEntry, angleName: angleField.name, pickedAt: { x: pick.x, y: pick.y } };
+          } catch (e) {
+            if (!okClicked) {
+              const stillOpen = await shimAny.evaluate<boolean>(
+                `(() => !!document.querySelector('.ns-dialog-panel[feature-type="draft"]'))()`,
+              ).catch(() => false);
+              if (stillOpen) await cancelOpenDialog(shimAny).catch(() => {});
+            }
+            throw e;
           }
-          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Draft');
-          return { newFeatures, draftLabel: draft.label, angleName: angleField.name, faceLabel: faceSel.name, planeLabel: planeSel.name };
         }, { kind: 'write' });
 
-        const shot = await shimAny.captureScreenshot().catch(() => null);
-        const content: Array<{ type: 'image'; data: string; mimeType: 'image/png' } | { type: 'text'; text: string }> = [];
-        if (shot) content.push({ type: 'image', data: shot.base64, mimeType: 'image/png' });
-        content.push({
-          type: 'text',
-          text: `draft: face "${applied.faceLabel}" — ${angle}° draft on neutral plane/face "${applied.planeLabel}" (via Draft control "${applied.draftLabel}", angle typed into "${applied.angleName}") — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')}${shot ? ' (screenshot provided).' : ' — screenshot unavailable.'}`,
-        });
-        return { content };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `draft: face "${applied.faceEntry}" picked at (${applied.pickedAt.x}, ${applied.pickedAt.y}) — ${angle}° draft on neutral plane "${applied.planeEntry}" (via Draft control "${applied.draftLabel}", angle typed into "${applied.angleName}") — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} — dialog closed and feature green.`,
+            },
+          ],
+        };
       },
     },
     {
       name: 'create_body_draft',
       description:
-        'Apply a draft angle to a part using a parting surface and pull direction. ' +
-        'Flow: validate (faceOrBodyLabel required, angle > 0) → find the Body draft control (resolved empirically from the live DOM — never guessed) → click it → select the part/face by label (live DOM — never guessed) → enter the draft angle (typed via insertText into an editable angle field) → commit OK → verify a new feature in the feature tree → screenshot. ' +
-        'Best-effort: the Body draft control, the part/face selection and the angle field are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The draft flow does not re-create the part. ' +
-        'Best-effort: if the part/face label cannot be resolved, no Body draft control is found, no editable angle field exists, the OK commit cannot be found, or no new feature appears in the tree, the tool reports not_supported and does NOT commit. Side effect on the current Part Studio on success.',
+        'Apply a Body draft to an EXISTING solid part in the current Part Studio via CDP — creates a NEW "Body draft" feature (it does not re-create the part). ' +
+        'Flow: validate (faceOrBodyLabel is a Part label, angle > 0) → snapshot the feature tree → activate "Body draft" via the Search tools palette → activate the "Parts" field (data-parameter-id="bodies") and click the part row in the tree Parts section, verifying "Part 1" appears in the field → activate "Pull direction" and click the datum-plane tree row (default Top), verifying "<Plane> plane" appears (selecting the pull direction auto-fills Parting entity) → type the draft angle → commit OK only when enabled → poll for the dialog to close → verify a new feature appeared in the tree and is not in red/error state. ' +
+        'Side effect on the current Part Studio on success — a Body draft feature is applied to the part. ' +
+        'Best-effort: if the palette, the part or plane selection, the angle field, or the OK commit cannot be verified, the tool cancels the dialog (unless OK was clicked) and reports not_supported instead of committing an unverified draft.',
       inputSchema: {
         type: 'object',
         properties: {
           faceOrBodyLabel: {
             type: 'string',
-            description: 'Label of the part/face to draft (required). Resolved from the live DOM by label — never guessed.',
+            description: 'Label of the part to draft as shown in the tree Parts section (e.g. "Part 1"). Required.',
           },
           angle: {
             type: 'number',
-            description: 'Draft angle in degrees (must be > 0; e.g. 5, 10). Typed via insertText into the live angle field — only when a field exists; if no editable angle field is found the tool does not guess.',
+            description: 'Draft angle in degrees (must be > 0; e.g. 5, 10). Typed into the dialog Angle field (data-parameter-id="angle").',
+          },
+          pullDirectionPlane: {
+            type: 'string',
+            enum: ['Top', 'Front', 'Right'],
+            description: 'Datum plane for the pull direction (default "Top"). Picked by its feature-tree row; also auto-fills the Parting entity.',
+          },
+          partingPlane: {
+            type: 'string',
+            enum: ['Top', 'Front', 'Right'],
+            description: 'Optional datum plane for the Parting entity. When omitted (or equal to pullDirectionPlane), the auto-filled value is left untouched.',
           },
         },
         required: ['faceOrBodyLabel', 'angle'],
@@ -4385,9 +4510,18 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
       handler: async (args) => {
         const faceOrBodyLabel = asString(args.faceOrBodyLabel, 'faceOrBodyLabel');
         const angle = asNumber(args.angle, 'angle', { positive: true });
+        const pullDirectionPlane = args.pullDirectionPlane === undefined ? 'Top' : asString(args.pullDirectionPlane, 'pullDirectionPlane');
+        if (!['Top', 'Front', 'Right'].includes(pullDirectionPlane)) {
+          throw new OnshapeError('validation', `Unsupported pullDirectionPlane "${pullDirectionPlane}"`, undefined, 'Use "Top", "Front", or "Right".');
+        }
+        const partingPlane = args.partingPlane === undefined ? undefined : asString(args.partingPlane, 'partingPlane');
+        if (partingPlane !== undefined && !['Top', 'Front', 'Right'].includes(partingPlane)) {
+          throw new OnshapeError('validation', `Unsupported partingPlane "${partingPlane}"`, undefined, 'Use "Top", "Front", or "Right".');
+        }
 
         const applied = await schedule(async () => {
-          // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
+          // 1. snapshot the feature tree BEFORE activation (activating Body draft
+          //    immediately inserts a pending "Body draft N" row).
           const beforeRaw = await shimAny.evaluate<string>(
             `(() => {
               const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
@@ -4396,8 +4530,7 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
               const out = [];
               for (const el of scoped) {
                 const id = el.dataset.id;
-                if (!id) continue;
-                if (id.endsWith('_node_id')) continue;
+                if (!id || id.endsWith('_node_id')) continue;
                 const name = (el.querySelector('.os-list-item-name')?.textContent || '').trim() || (el.textContent || '').trim().slice(0, 80);
                 if (!name || /^Parts/.test(name)) continue;
                 out.push({ id, name });
@@ -4408,137 +4541,148 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           let before: Array<{ id: string; name: string }> = [];
           try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
 
-          // 2. resolve + click the Body draft control (never guessed — prefer a body-scoped control)
-          const draft = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /draft/.test(hay(el)));
-              if (!named.length) return null;
-              const bodyNamed = named.filter(el => /body/.test(hay(el)));
-              const best = bodyNamed[0] || named[0];
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!draft || !draft.x || !draft.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Body draft control — no button/menu item matching /draft/i found in the live DOM. Not guessing.', undefined, 'Inspect the Body/feature tab (Body draft control or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
-          }
-          await shimAny.clickAt(draft.x, draft.y);
-          await sleep(1200);
+          const readField = async (paramId: string): Promise<string> => {
+            return (await shimAny.evaluate<string>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="bodyDraft"] [data-parameter-id="${paramId}"] .os-param-query-list'); return el ? el.innerText.replace(/\\s+/g, ' ').trim() : ''; })()`,
+            )) ?? '';
+          };
+          const fieldPos = async (paramId: string): Promise<{ x: number; y: number } | null> => {
+            return (await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="bodyDraft"] [data-parameter-id="${paramId}"] .os-param-query-list'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+            )) ?? null;
+          };
+          const treeRowPos = async (label: string): Promise<{ x: number; y: number } | null> => {
+            return (await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => { const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(e => (e.querySelector('.os-list-item-name')?.textContent || '').trim() === ${JSON.stringify(label)}); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width * 0.4), y: Math.round(r.y + r.height / 2) }; })()`,
+            )) ?? null;
+          };
+          // Activate a query-list field, then click a feature-tree row and verify
+          // the field lists the expected text.
+          const pickFromTree = async (paramId: string, label: string, expected: RegExp, what: string): Promise<string> => {
+            const pos = await fieldPos(paramId);
+            if (!pos) throw new OnshapeError('not_supported', `Could not locate the "${what}" field in the Body draft dialog. Not guessing.`, undefined, 'Inspect the open Body draft dialog.');
+            await shimAny.clickAt(pos.x, pos.y);
+            await sleep(600);
+            const row = await treeRowPos(label);
+            if (!row) throw new OnshapeError('not_supported', `Could not locate "${label}" in the feature tree for the "${what}" field. Not guessing.`, undefined, 'Inspect the feature tree before retrying.');
+            await shimAny.clickAt(row.x, row.y);
+            let text = '';
+            for (let i = 0; i < 10; i++) {
+              await sleep(700);
+              text = await readField(paramId);
+              if (expected.test(text)) break;
+            }
+            if (!expected.test(text)) {
+              throw new OnshapeError('not_supported', `"${what}" reads "${text || '(empty)'}" after clicking "${label}" in the tree — expected ${expected}. Not committing.`, undefined, 'Inspect the open Body draft dialog and retry.');
+            }
+            return text;
+          };
 
-          // 3. select the part/face by label (live DOM — never guessed)
-          const partOrFace = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
-            `(() => {
-              const needle = ${JSON.stringify(faceOrBodyLabel)}.toLowerCase();
-              const items = [...document.querySelectorAll('div.os-list-item[data-id], [role="option"], [role="menuitem"], button, [aria-label]')];
-              const nameOf = (i) => (i.querySelector('.os-list-item-name')?.textContent || i.textContent || i.getAttribute('aria-label') || '').trim();
-              const exact = items.find(i => nameOf(i).toLowerCase() === needle);
-              const best = exact || items.find(i => nameOf(i).toLowerCase().includes(needle));
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: nameOf(best).slice(0, 80) };
-            })()`,
-          );
-          if (!partOrFace || !partOrFace.x || !partOrFace.y) {
-            throw new OnshapeError('not_supported', `Could not locate part/face "${faceOrBodyLabel}" in the live DOM after activating the Body draft control — the part/face-selection UI flow is unreliable in the browser. Not guessing.`, undefined, 'Take a screenshot to confirm the part/face label as it appears in the UI, then retry.');
-          }
-          await shimAny.clickAt(partOrFace.x, partOrFace.y);
-          await sleep(800);
-
-          // 4. find the angle field, clear it, type, verify
-          const angleStr = String(angle);
-          const angleField = await typeIntoQuantityField(shimAny, 'angle|degree|draft|twist|tilt', 'angle', angleStr);
-
-          // 5. commit OK
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-              `(() => {
-                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-              })()`,
+          let okClicked = false;
+          try {
+            await activateToolViaSearch(shimAny, 'Body draft', 'Body draft');
+            const dialogReady = await shimAny.evaluate<boolean>(
+              `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="bodyDraft"]'); return !!d && d.getBoundingClientRect().width > 50 && !!d.querySelector('[data-parameter-id="bodies"] .os-param-query-list'); })()`,
             );
-          }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the OK button — the Body draft flow may not have completed. Cancel any active dialog in the UI before retrying.');
-          }
+            if (!dialogReady) throw new OnshapeError('not_supported', 'Search tools activated "Body draft" but no Body draft dialog with a Parts field opened. Not continuing unverified.', undefined, 'Inspect the open tab and retry.');
 
-          // 6. verify the feature tree shows a new feature
-          const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
-          if (newFeatures.length === 0) {
-            throw new OnshapeError('not_supported', `Body draft committed but the feature tree shows no new feature (before: ${before.length}) — the draft may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the Body draft dialog needs a different commit control, update the tool.');
+            // 2. Parts to draft: click the part row in the Parts section.
+            const bodiesText = await pickFromTree('bodies', faceOrBodyLabel, new RegExp(escapeRegExp(faceOrBodyLabel), 'i'), 'Parts');
+
+            // 3. Pull direction: datum plane by tree row (auto-fills Parting entity).
+            const pullText = await pickFromTree('pullDirection', pullDirectionPlane, new RegExp(escapeRegExp(pullDirectionPlane), 'i'), 'Pull direction');
+
+            // 4. Parting entity only when explicitly different from the pull plane.
+            let partingText = '';
+            if (partingPlane !== undefined && partingPlane !== pullDirectionPlane) {
+              partingText = await pickFromTree('partingObject', partingPlane, new RegExp(escapeRegExp(partingPlane), 'i'), 'Parting entity');
+            } else {
+              partingText = await readField('partingObject');
+            }
+
+            // 5. Pre-OK regen check: a still-invalid draft reports in the title.
+            await sleep(1200);
+            const regenError = await shimAny.evaluate<string | null>(
+              `(() => { const t = document.querySelector('.ns-dialog-panel[feature-type="bodyDraft"] .ns-dialog-title'); return t ? (t.getAttribute('data-bs-original-title') || '') : null; })()`,
+            );
+            if (regenError && /did not regenerate/i.test(regenError)) {
+              throw new OnshapeError('not_supported', `Body draft dialog reports a regen error before commit: ${regenError} — not committing an invalid draft.`, undefined, 'Check the Parts / Pull direction selections and retry.');
+            }
+
+            // 6. Draft angle (dialog default is 3 deg — always type the requested value).
+            await typeIntoQuantityField(shimAny, 'angle', 'angle', String(angle), 'angle');
+
+            // 7. Commit OK — only when enabled.
+            const okState = await shimAny.evaluate<{ x: number; y: number; disabled: boolean } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="bodyDraft"] .ns-dialog-button-ok'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), disabled: el.classList.contains('disabled') || el.hasAttribute('disabled') }; })()`,
+            ) ?? null;
+            if (!okState) throw new OnshapeError('not_supported', 'Could not find the OK button in the Body draft dialog. Cancel any active dialog before retrying.');
+            if (okState.disabled) throw new OnshapeError('not_supported', 'OK is disabled in the Body draft dialog — the draft is not ready to commit. Not committing.', undefined, 'Inspect the open Body draft dialog and retry.');
+            okClicked = true;
+            await shimAny.clickAt(okState.x, okState.y);
+            let closed = await waitForDialogClosed(shimAny, 40, 1000);
+            if (!closed) {
+              await shimAny.clickAt(okState.x, okState.y);
+              closed = await waitForDialogClosed(shimAny, 40, 1000);
+            }
+            if (!closed) throw new OnshapeError('not_supported', 'Clicked OK but the Body draft dialog did not close — the draft may not have committed. Inspect the dialog before retrying.');
+
+            // 8. Verify a new feature appeared and is green.
+            const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
+            if (newFeatures.length === 0) {
+              throw new OnshapeError('not_supported', `Body draft committed but the feature tree shows no new feature (before: ${before.length}) — the draft may not have applied.`, undefined, 'Inspect the feature tree before retrying.');
+            }
+            await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Body draft');
+            return { newFeatures, bodiesText, pullText, partingText };
+          } catch (e) {
+            if (!okClicked) {
+              const stillOpen = await shimAny.evaluate<boolean>(
+                `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="bodyDraft"]'); return !!d && d.getBoundingClientRect().width > 50; })()`,
+              ).catch(() => false);
+              if (stillOpen) await cancelOpenDialog(shimAny).catch(() => {});
+            }
+            throw e;
           }
-          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Body draft');
-          return { newFeatures, draftLabel: draft.label, angleName: angleField.name, partOrFaceLabel: partOrFace.name };
         }, { kind: 'write' });
 
-        const shot = await shimAny.captureScreenshot().catch(() => null);
-        const content: Array<{ type: 'image'; data: string; mimeType: 'image/png' } | { type: 'text'; text: string }> = [];
-        if (shot) content.push({ type: 'image', data: shot.base64, mimeType: 'image/png' });
-        content.push({
-          type: 'text',
-          text: `body draft: part/face "${applied.partOrFaceLabel}" — ${angle}° draft (via Body draft control "${applied.draftLabel}", angle typed into "${applied.angleName}") — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')}${shot ? ' (screenshot provided).' : ' — screenshot unavailable.'}`,
-        });
-        return { content };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `body draft: parts "${applied.bodiesText}" — ${angle}° draft, pull direction "${applied.pullText}", parting entity "${applied.partingText || '(auto-filled)'}" — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} — dialog closed and feature green.`,
+            },
+          ],
+        };
       },
     },
     {
       name: 'create_cap',
       description:
-        'Create one or more end caps for frame segments (custom feature). ' +
-        'Flow: validate (segmentLabel required — label of the frame segment to cap; side="start"|"end"|"both", default "both") → find the End cap control (resolved empirically from the live DOM — never guessed) → click it → select the segment by label (live DOM — never guessed) → select the side (live DOM — never guessed) → commit OK → verify a new feature in the tree → screenshot. ' +
-        'This is a best-effort drive of a custom feature via CDP: the End cap control, the segment selection, the side selection and the OK commit are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. The End cap is a CUSTOM feature (not a built-in Part Studio feature) — it may not be reachable via built-in clicks at all. ' +
-        'Side effect on the current Part Studio on success — an end cap is created on the frame segment (exact cap scope NOT verifiable from the browser; confirm in the returned screenshot). ' +
-        'Best-effort: if the End cap control cannot be found, the segment cannot be resolved, the side cannot be resolved, or the OK commit cannot be found, the tool reports not_supported and does NOT commit.',
+        'Create an End cap on a face of the current Part Studio via CDP — drives the real "End cap" dialog (feature-type="endcap"). ' +
+        'Flow: snapshot the feature tree → activate "End cap" via the Search tools palette (never toolbar-icon label matching) → verify the endcap dialog with its "faces" query-list → activate the Faces field and pick the face in the 3D viewport (selectFaceAt, hover-verified), verifying the Faces field lists a Face of … → optionally type thickness → commit OK (only when enabled) → verify the dialog closed, a new feature appeared in the tree, and it is not in red/error state. ' +
+        'The picked face must be a frame-segment start/end face (the dialog error is "Select frame segment start or end face to create endcap"); on a plain extruded block the top/bottom end faces are the candidates. faceX/faceY are viewport-pixel positions in the CURRENT (default) view — take a FRESH screenshot first; no zooming/panning between the screenshot and the call. ' +
+        'Side effect on the current Part Studio on success — an End cap feature is created (dialog defaults: profile type "Match profile", thickness 5 mm, offset 0 mm — thickness is only changed when passed). ' +
+        'Best-effort: if the palette, the face pick, the Faces verification, a requested thickness, or the OK commit cannot be verified, the tool cancels the dialog (unless OK was clicked) and reports not_supported instead of committing an unverified cap.',
       inputSchema: {
         type: 'object',
         properties: {
-          segmentLabel: {
-            type: 'string',
-            description: 'Label of the frame segment to cap (required). Resolved from the live DOM by label — never guessed.',
-          },
-          side: {
-            type: 'string',
-            enum: ['start', 'end', 'both'],
-            description: 'Which end(s) of the segment to cap (optional, default "both"). Resolved from the live DOM by side control — never guessed.',
+          faceX: { type: 'number', description: 'Viewport-pixel X of the face to cap (a frame-segment start/end face) — from a FRESH screenshot in the default view. Required.' },
+          faceY: { type: 'number', description: 'Viewport-pixel Y of the face to cap — from a FRESH screenshot in the default view. Required.' },
+          thickness: {
+            type: 'number',
+            description: 'Optional cap thickness to type into the dialog thickness field (must be > 0; e.g. 5). When omitted, the dialog default (5 mm) is left untouched and reported.',
           },
         },
-        required: ['segmentLabel'],
+        required: ['faceX', 'faceY'],
       },
       handler: async (args) => {
-        const segmentLabel = asString(args.segmentLabel, 'segmentLabel');
-        const sideRaw = args.side === undefined ? 'both' : args.side;
-        if (typeof sideRaw !== 'string' || !['start', 'end', 'both'].includes(sideRaw)) {
-          throw new OnshapeError('validation', `side must be "start", "end" or "both", got ${JSON.stringify(sideRaw)}`, undefined, 'Pass side: "start", "end" or "both" (default "both").');
-        }
-        const side = sideRaw as 'start' | 'end' | 'both';
+        const faceX = asNumber(args.faceX, 'faceX');
+        const faceY = asNumber(args.faceY, 'faceY');
+        const thickness = args.thickness === undefined ? undefined : asNumber(args.thickness, 'thickness', { positive: true });
 
         const applied = await schedule(async () => {
-          // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
+          // 1. snapshot the feature tree BEFORE activation (activating End cap
+          //    immediately inserts a pending "End cap N" row).
           const beforeRaw = await shimAny.evaluate<string>(
             `(() => {
               const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
@@ -4547,8 +4691,7 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
               const out = [];
               for (const el of scoped) {
                 const id = el.dataset.id;
-                if (!id) continue;
-                if (id.endsWith('_node_id')) continue;
+                if (!id || id.endsWith('_node_id')) continue;
                 const name = (el.querySelector('.os-list-item-name')?.textContent || '').trim() || (el.textContent || '').trim().slice(0, 80);
                 if (!name || /^Parts/.test(name)) continue;
                 out.push({ id, name });
@@ -4559,158 +4702,129 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           let before: Array<{ id: string; name: string }> = [];
           try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
 
-          // 2. resolve + click the End cap control (never guessed — a custom feature, not a built-in)
-          const cap = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /end.?cap/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!cap || !cap.x || !cap.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the End cap control — no button/menu item matching /end.?cap/i found in the live DOM. The End cap is a CUSTOM feature (not a built-in Part Studio feature) and may not be reachable via built-in clicks. Not guessing.', undefined, 'Inspect the Frame/segment tab (End cap control or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
-          }
-          await shimAny.clickAt(cap.x, cap.y);
-          await sleep(1200);
-
-          // 3. select the frame segment by label (live DOM — never guessed)
-          const segment = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
-            `(() => {
-              const needle = ${JSON.stringify(segmentLabel)}.toLowerCase();
-              const items = [...document.querySelectorAll('div.os-list-item[data-id], [role="option"], [role="menuitem"], button, [aria-label]')];
-              const nameOf = (i) => (i.querySelector('.os-list-item-name')?.textContent || i.textContent || i.getAttribute('aria-label') || '').trim();
-              const exact = items.find(i => nameOf(i).toLowerCase() === needle);
-              const best = exact || items.find(i => nameOf(i).toLowerCase().includes(needle));
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: nameOf(best).slice(0, 80) };
-            })()`,
-          );
-          if (!segment || !segment.x || !segment.y) {
-            throw new OnshapeError('not_supported', `Could not locate frame segment "${segmentLabel}" in the live DOM after activating the End cap control — the segment-selection UI flow is unreliable in the browser. Not guessing.`, undefined, 'Take a screenshot to confirm the segment label as it appears in the UI, then retry.');
-          }
-          await shimAny.clickAt(segment.x, segment.y);
-          await sleep(800);
-
-          // 4. select the side (live DOM — never guessed)
-          const sidePattern = side === 'both' ? '\\bboth\\b' : `\\b${side}\\b`;
-          const sideControl = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const needle = ${JSON.stringify(sidePattern)};
-              const re = new RegExp(needle, 'i');
-              const els = [...document.querySelectorAll('button, [role="button"], [role="radio"], [role="menuitem"], [role="tab"], label, [aria-label], input[type="radio"]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => re.test(hay(el)) && !/end.?cap/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!sideControl || !sideControl.x || !sideControl.y) {
-            throw new OnshapeError('not_supported', `Could not locate a side control matching "${side}" in the live DOM after selecting the segment — the End cap side-selection flow is unreliable in the browser. Not committing an unconfigured cap.`, undefined, 'Inspect the open End cap dialog (side control/radio) or take a screenshot to see the expected flow, then update the tool.');
-          }
-          await shimAny.clickAt(sideControl.x, sideControl.y);
-          await sleep(600);
-
-          // 5. commit OK
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-              `(() => {
-                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-              })()`,
+          let okClicked = false;
+          try {
+            // 2. activate End cap via the Search tools palette (never toolbar-icon label matching).
+            const capLabel = await activateToolViaSearch(shimAny, 'End cap', 'end cap');
+            const dialogReady = await shimAny.evaluate<boolean>(
+              `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="endcap"]'); return !!d && d.getBoundingClientRect().width > 50 && !!d.querySelector('[data-parameter-id="faces"] .os-param-query-list'); })()`,
             );
-          }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the OK button — the End cap flow may not have completed. Cancel any active dialog in the UI before retrying.');
-          }
+            if (!dialogReady) throw new OnshapeError('not_supported', 'Search tools activated "End cap" but no End cap dialog with a Faces field opened. Not continuing unverified.', undefined, 'Inspect the open tab and retry.');
 
-          // 6. verify a new feature in the tree (aware of the limits)
-          const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
-          if (newFeatures.length === 0) {
-            throw new OnshapeError('not_supported', `End cap committed but the feature tree shows no new feature (before: ${before.length}) — the End cap is a custom feature and its creation is NOT verifiable from the browser. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the End cap dialog needs a different commit control, update the tool.');
+            // 3. activate the Faces field, then pick the face in the viewport.
+            const fieldPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="endcap"] [data-parameter-id="faces"] .os-param-query-list'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+            ) ?? null;
+            if (!fieldPos || !fieldPos.x || !fieldPos.y) throw new OnshapeError('not_supported', 'Could not locate the End cap "Faces" field. Not guessing.', undefined, 'Inspect the open End cap dialog.');
+            await shimAny.clickAt(fieldPos.x, fieldPos.y);
+            await sleep(600);
+            const pick = await selectFaceAt(shimAny, faceX, faceY, { maxAttempts: 6, searchRadiusPx: 22 });
+            let entry = '';
+            for (let i = 0; i < 10; i++) {
+              await sleep(700);
+              const v = await shimAny.evaluate<string | null>(
+                `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="endcap"] [data-parameter-id="faces"] .os-param-query-list-entry-text'); return el ? el.textContent.trim() : null; })()`,
+              );
+              if (v) { entry = v; break; }
+            }
+            if (!entry || !/face/i.test(entry)) {
+              throw new OnshapeError('not_supported', `Face picked at (${pick.x}, ${pick.y}) but the End cap "Faces" field reads "${entry || '(empty)'}" — the selection did not register. Not committing.`, undefined, 'Retry with a point visibly ON a frame-segment start/end face in the default view.');
+            }
+
+            // 4. thickness (only when requested; otherwise leave the dialog default).
+            let thicknessLabel = '(dialog default)';
+            if (thickness !== undefined) {
+              const field = await typeIntoQuantityField(shimAny, 'thickness', 'thickness', String(thickness), 'thickness');
+              thicknessLabel = field.name;
+            }
+
+            // 4b. pre-OK regen check: the dialog title carries the regen error
+            //     (e.g. a non-frame-segment face: "Invalid selection. Select either
+            //     end or start face of frame segment to build a cap.") — do not
+            //     commit a feature Onshape already reports as invalid.
+            await sleep(1200);
+            const regenError = await shimAny.evaluate<string | null>(
+              `(() => { const t = document.querySelector('.ns-dialog-panel[feature-type="endcap"] .ns-dialog-title'); return t ? (t.getAttribute('data-bs-original-title') || '') : null; })()`,
+            );
+            if (regenError && /did not regenerate/i.test(regenError)) {
+              throw new OnshapeError('not_supported', `End cap dialog reports a regen error before commit: ${regenError} — not committing an invalid cap.`, undefined, 'Pick a frame-segment start/end face (End cap only caps Frame segments, not extrude faces).');
+            }
+
+            // 5. commit OK — only when enabled.
+            const okState = await shimAny.evaluate<{ x: number; y: number; disabled: boolean } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="endcap"] .ns-dialog-button-ok'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), disabled: el.classList.contains('disabled') || el.hasAttribute('disabled') }; })()`,
+            ) ?? null;
+            if (!okState) throw new OnshapeError('not_supported', 'Could not find the OK button in the End cap dialog. Cancel any active dialog before retrying.');
+            if (okState.disabled) throw new OnshapeError('not_supported', 'OK is disabled in the End cap dialog — the Faces pick is not ready to commit. Not committing.', undefined, 'Inspect the open End cap dialog (Faces) and retry.');
+            okClicked = true;
+            await shimAny.clickAt(okState.x, okState.y);
+            let closed = await waitForDialogClosed(shimAny);
+            if (!closed) {
+              await shimAny.clickAt(okState.x, okState.y);
+              closed = await waitForDialogClosed(shimAny);
+            }
+            if (!closed) throw new OnshapeError('not_supported', 'Clicked OK but the End cap dialog did not close — the cap may not have committed. Inspect the dialog before retrying.');
+
+            // 6. verify a new feature appeared and is green.
+            const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
+            if (newFeatures.length === 0) {
+              throw new OnshapeError('not_supported', `End cap committed but the feature tree shows no new feature (before: ${before.length}) — the cap may not have applied.`, undefined, 'Inspect the feature tree before retrying.');
+            }
+            await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'End cap');
+            return { newFeatures, capLabel, thicknessLabel, pickedAt: { x: pick.x, y: pick.y }, entry };
+          } catch (e) {
+            // If the End cap dialog is still open and OK was never clicked, cancel
+            // it so the pending "End cap N" row does not linger. NEVER cancel after OK.
+            if (!okClicked) {
+              const stillOpen = await shimAny.evaluate<boolean>(
+                `(() => !!document.querySelector('.ns-dialog-panel[feature-type="endcap"]'))()`,
+              ).catch(() => false);
+              if (stillOpen) await cancelOpenDialog(shimAny).catch(() => {});
+            }
+            throw e;
           }
-          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'End cap');
-          return { newFeatures, capLabel: cap.label, segmentName: segment.name, sideLabel: sideControl.label, side };
         }, { kind: 'write' });
 
-        const shot = await shimAny.captureScreenshot().catch(() => null);
-        const content: Array<{ type: 'image'; data: string; mimeType: 'image/png' } | { type: 'text'; text: string }> = [];
-        if (shot) content.push({ type: 'image', data: shot.base64, mimeType: 'image/png' });
-        content.push({
-          type: 'text',
-          text: `end cap: segment "${applied.segmentName}" (${applied.side}) — via End cap control "${applied.capLabel}", side control "${applied.sideLabel}" — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')}${shot ? ' (screenshot provided).' : ' — screenshot unavailable.'} Note: the End cap is a custom feature — exact cap scope is NOT verifiable from the browser.`,
-        });
-        return { content };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `end cap: face "${applied.entry}" picked at (${applied.pickedAt.x}, ${applied.pickedAt.y}) (via End cap control "${applied.capLabel}", thickness ${applied.thicknessLabel}) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} — dialog closed and feature green.`,
+            },
+          ],
+        };
       },
     },
     {
       name: 'create_face_blend',
       description:
-        'Blend 2 or more faces to create a seamless transition between them.',
+        'Blend two faces of an EXISTING solid body in the current Part Studio via CDP — creates a NEW "Face blend" feature (it does not re-create the part). ' +
+        'Flow: snapshot the feature tree → activate "Face blend" via the Search tools palette (never toolbar-icon label matching) → verify the faceBlend dialog with its Side 1 / Side 2 query lists → activate Side 1 and pick the first face in the 3D viewport (selectFaceAt, hover-verified), verifying Side 1 lists a Face of … → activate Side 2 and pick the second face the same way, verifying Side 2 lists a Face of … → type the radius → commit OK (only when enabled) → poll for the dialog to close → verify a new feature appeared in the tree and is not in red/error state. ' +
+        'The two faces must share an edge (e.g. the top and a side face of an extruded block); blending faces that do not meet cannot build and the feature will stay red. ' +
+        'faceAX/faceAY and faceBX/faceBY are viewport-pixel positions in the CURRENT (default) view, camera-dependent — pick points visibly ON the faces from a fresh view and do not zoom or pan between picking and calling. ' +
+        'Best-effort: if the palette, either face pick, either Side verification, the radius field, or the OK commit cannot be verified, the tool cancels the dialog (unless OK was clicked) and reports not_supported instead of committing an unverified blend. ' +
+        'Note: the dialog\'s "Trim type" is a Walls/Detached select (default Walls), not a checkbox — it is left at the dialog default and reported as such.',
       inputSchema: {
         type: 'object',
         properties: {
-          faceA: {
-            type: 'string',
-            description: 'Label of the first face to blend (required). Resolved from the live DOM by label — never guessed.',
-          },
-          faceB: {
-            type: 'string',
-            description: 'Label of the second face to blend (required). Resolved from the live DOM by label — never guessed. Must differ from faceA.',
-          },
-          radius: {
-            type: 'number',
-            description: 'Blend radius to configure (must be > 0; e.g. 2). Typed via insertText into the live radius field — only when a field exists; if no editable radius field is found the tool does not guess.',
-          },
-          trim: {
-            type: 'boolean',
-            description: 'Whether to trim the blend result (default true). Best-effort: applied to the live checkbox/toggle if one is found — never guessed; if no matching checkbox is found, the option is left unchanged and reported as such.',
-          },
+          faceAX: { type: 'number', description: 'Viewport-pixel X of the first face (Side 1) — a point visibly ON the face in the default view. Required.' },
+          faceAY: { type: 'number', description: 'Viewport-pixel Y of the first face (Side 1). Required.' },
+          faceBX: { type: 'number', description: 'Viewport-pixel X of the second face (Side 2) — a different face that shares an edge with Side 1. Required.' },
+          faceBY: { type: 'number', description: 'Viewport-pixel Y of the second face (Side 2). Required.' },
+          radius: { type: 'number', description: 'Blend radius to configure (must be > 0; e.g. 2). Typed via insertText into the live radius field.' },
         },
-        required: ['faceA', 'faceB', 'radius'],
+        required: ['faceAX', 'faceAY', 'faceBX', 'faceBY', 'radius'],
       },
       handler: async (args) => {
-        const faceA = asString(args.faceA, 'faceA');
-        const faceB = asString(args.faceB, 'faceB');
-        if (faceA === faceB) {
-          throw new OnshapeError('validation', `faceA and faceB must be different faces (both are "${faceA}")`, undefined, 'Pass two distinct face labels.');
-        }
+        const faceAX = asNumber(args.faceAX, 'faceAX');
+        const faceAY = asNumber(args.faceAY, 'faceAY');
+        const faceBX = asNumber(args.faceBX, 'faceBX');
+        const faceBY = asNumber(args.faceBY, 'faceBY');
         const radius = asNumber(args.radius, 'radius', { positive: true });
-        const trim = args.trim === undefined ? true : asBool(args.trim, 'trim');
 
         const applied = await schedule(async () => {
-          // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
+          // 1. snapshot the feature tree BEFORE activation (activating Face blend
+          //    immediately inserts a pending "Face blend N" row).
           const beforeRaw = await shimAny.evaluate<string>(
             `(() => {
               const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
@@ -4719,8 +4833,7 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
               const out = [];
               for (const el of scoped) {
                 const id = el.dataset.id;
-                if (!id) continue;
-                if (id.endsWith('_node_id')) continue;
+                if (!id || id.endsWith('_node_id')) continue;
                 const name = (el.querySelector('.os-list-item-name')?.textContent || '').trim() || (el.textContent || '').trim().slice(0, 80);
                 if (!name || /^Parts/.test(name)) continue;
                 out.push({ id, name });
@@ -4731,186 +4844,134 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           let before: Array<{ id: string; name: string }> = [];
           try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
 
-          // 2. find + click the Face Blend control (live DOM — never guessed)
-          const faceBlend = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /face.?blend/.test(hay(el)));
-              const best = named[0] || els.filter(el => /blend/.test(hay(el)))[0] || null;
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!faceBlend || !faceBlend.x || !faceBlend.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Face Blend control — no button/menu item matching /face.?blend/i found in the live DOM. Not guessing.', undefined, 'Inspect the open body/feature tab (Face Blend toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
-          }
-          await shimAny.clickAt(faceBlend.x, faceBlend.y);
-          await sleep(1200);
-
-          // 3. select the two faces (live DOM by label — never guessed)
-          const selectFace = async (label: string): Promise<{ name: string }> => {
-            const found = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
-              `(() => {
-                const needle = ${JSON.stringify(label)}.toLowerCase();
-                const items = [...document.querySelectorAll('div.os-list-item[data-id], [role="option"], [role="menuitem"], button, [aria-label]')];
-                const nameOf = (i) => (i.querySelector('.os-list-item-name')?.textContent || i.textContent || i.getAttribute('aria-label') || '').trim();
-                const exact = items.find(i => nameOf(i).toLowerCase() === needle);
-                const best = exact || items.find(i => nameOf(i).toLowerCase().includes(needle));
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: nameOf(best).slice(0, 80) };
-              })()`,
+          let okClicked = false;
+          try {
+            // 2. activate Face blend via the Search tools palette (never toolbar-icon label matching).
+            const blendLabel = await activateToolViaSearch(shimAny, 'Face blend', 'face blend');
+            const dialogReady = await shimAny.evaluate<boolean>(
+              `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="faceBlend"]'); return !!d && d.getBoundingClientRect().width > 50 && !!d.querySelector('[data-parameter-id="side1"] .os-param-query-list') && !!d.querySelector('[data-parameter-id="side2"] .os-param-query-list'); })()`,
             );
-            if (!found || !found.x || !found.y) {
-              throw new OnshapeError('not_supported', `Could not locate face "${label}" in the live DOM after activating the Face Blend control — the face-selection UI flow is unreliable in the browser. Not guessing.`, undefined, 'Take a screenshot to confirm the face label as it appears in the UI, then retry.');
+            if (!dialogReady) throw new OnshapeError('not_supported', 'Search tools activated "Face blend" but no Face blend dialog with Side 1 / Side 2 fields opened. Not continuing unverified.', undefined, 'Inspect the open tab and retry.');
+
+            // 3. activate a Side field, then pick its face in the viewport and verify the field.
+            const pickSide = async (paramId: 'side1' | 'side2', x: number, y: number, sideName: string): Promise<{ entry: string; pick: FaceSelectResult }> => {
+              const fieldPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+                `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="faceBlend"] [data-parameter-id="${paramId}"] .os-param-query-list'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+              ) ?? null;
+              if (!fieldPos || !fieldPos.x || !fieldPos.y) throw new OnshapeError('not_supported', `Could not locate the Face blend "${sideName}" field. Not guessing.`, undefined, 'Inspect the open Face blend dialog.');
+              await shimAny.clickAt(fieldPos.x, fieldPos.y);
+              await sleep(600);
+              const pick = await selectFaceAt(shimAny, x, y, { maxAttempts: 6, searchRadiusPx: 22 });
+              let entry = '';
+              for (let i = 0; i < 10; i++) {
+                await sleep(700);
+                const v = await shimAny.evaluate<string | null>(
+                  `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="faceBlend"] [data-parameter-id="${paramId}"] .os-param-query-list-entry-text'); return el ? el.textContent.trim() : null; })()`,
+                );
+                if (v) { entry = v; break; }
+              }
+              if (!entry || !/face/i.test(entry)) {
+                throw new OnshapeError('not_supported', `Face picked at (${pick.x}, ${pick.y}) but the Face blend "${sideName}" field reads "${entry || '(empty)'}" — the selection did not register. Not committing.`, undefined, 'Retry with a point visibly ON the face in the default view.');
+              }
+              return { entry, pick };
+            };
+            const side1 = await pickSide('side1', faceAX, faceAY, 'Side 1');
+            const side2 = await pickSide('side2', faceBX, faceBY, 'Side 2');
+
+            // 4. radius (dialog default is 5 mm — always type the requested value).
+            const radiusField = await typeIntoQuantityField(shimAny, 'radius', 'radius', String(radius), 'radius');
+
+            // 5. pre-OK regen check: the dialog title carries the regen error when the
+            //    two faces cannot be blended — do not commit a feature already reported invalid.
+            await sleep(1200);
+            const regenError = await shimAny.evaluate<string | null>(
+              `(() => { const t = document.querySelector('.ns-dialog-panel[feature-type="faceBlend"] .ns-dialog-title'); return t ? (t.getAttribute('data-bs-original-title') || '') : null; })()`,
+            );
+            if (regenError && /did not regenerate/i.test(regenError)) {
+              throw new OnshapeError('not_supported', `Face blend dialog reports a regen error before commit: ${regenError} — not committing an invalid blend.`, undefined, 'Pick two faces that share an edge and retry.');
             }
-            await shimAny.clickAt(found.x, found.y);
-            await sleep(800);
-            return { name: found.name };
-          };
-          const faceASel = await selectFace(faceA);
-          const faceBSel = await selectFace(faceB);
 
-          // 4. find the radius field, clear it, type, verify
-          const radiusStr = String(radius);
-          const radiusField = await typeIntoQuantityField(shimAny, 'radius', 'radius', radiusStr);
+            // 6. commit OK — only when enabled.
+            const okState = await shimAny.evaluate<{ x: number; y: number; disabled: boolean } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="faceBlend"] .ns-dialog-button-ok'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), disabled: el.classList.contains('disabled') || el.hasAttribute('disabled') }; })()`,
+            ) ?? null;
+            if (!okState) throw new OnshapeError('not_supported', 'Could not find the OK button in the Face blend dialog. Cancel any active dialog before retrying.');
+            if (okState.disabled) throw new OnshapeError('not_supported', 'OK is disabled in the Face blend dialog — the Side 1 / Side 2 picks are not ready to commit. Not committing.', undefined, 'Inspect the open Face blend dialog and retry.');
+            okClicked = true;
+            await shimAny.clickAt(okState.x, okState.y);
+            let closed = await waitForDialogClosed(shimAny);
+            if (!closed) {
+              await shimAny.clickAt(okState.x, okState.y);
+              closed = await waitForDialogClosed(shimAny);
+            }
+            if (!closed) throw new OnshapeError('not_supported', 'Clicked OK but the Face blend dialog did not close — the blend may not have committed. Inspect the dialog before retrying.');
 
-          // 5. best-effort apply the trim option (live checkbox/toggle — never guessed)
-          const trimResult = await shimAny.evaluate<{ found: boolean; checked: boolean; toggled: boolean; label: string } | undefined>(
-            `(() => {
-              const els = [...document.querySelectorAll('input[type="checkbox"], [role="checkbox"], [role="switch"]')];
-              const labelOf = (el) => {
-                const parts = [];
-                const id = el.id;
-                if (id) {
-                  const lab = document.querySelector('label[for="' + CSS.escape(id) + '"]');
-                  if (lab) parts.push(lab.textContent);
-                }
-                const wrap = el.closest('label');
-                if (wrap) parts.push(wrap.textContent);
-                parts.push(el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('name'));
-                const labelledBy = el.getAttribute('aria-labelledby');
-                if (labelledBy) {
-                  const ref = document.getElementById(labelledBy);
-                  if (ref) parts.push(ref.textContent);
-                }
-                return parts.filter(Boolean).join(' ').trim().toLowerCase();
-              };
-              const isChecked = (el) => el.type === 'checkbox' ? !!el.checked : el.getAttribute('aria-checked') === 'true';
-              const best = els.find(el => /trim/.test(labelOf(el)));
-              if (!best) return { found: false, checked: false, toggled: false, label: '' };
-              const was = isChecked(best);
-              let toggled = false;
-              if (was !== ${JSON.stringify(trim)}) {
-                best.click();
-                toggled = true;
-              }
-              const after = isChecked(best);
-              return { found: true, checked: after, toggled, label: labelOf(best).slice(0, 80) };
-            })()`,
-          );
-
-          // 6. commit OK via the checkmark/OK control (never guessed)
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-              `(() => {
-                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-              })()`,
-            );
+            // 7. verify a new feature appeared and is green.
+            const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
+            if (newFeatures.length === 0) {
+              throw new OnshapeError('not_supported', `Face blend committed but the feature tree shows no new feature (before: ${before.length}) — the blend may not have applied.`, undefined, 'Inspect the feature tree before retrying.');
+            }
+            await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Face blend');
+            return { newFeatures, blendLabel, radiusName: radiusField.name, side1, side2 };
+          } catch (e) {
+            // If the dialog is still open and OK was never clicked, cancel it so the
+            // pending "Face blend N" row does not linger. NEVER cancel after OK.
+            if (!okClicked) {
+              const stillOpen = await shimAny.evaluate<boolean>(
+                `(() => !!document.querySelector('.ns-dialog-panel[feature-type="faceBlend"]'))()`,
+              ).catch(() => false);
+              if (stillOpen) await cancelOpenDialog(shimAny).catch(() => {});
+            }
+            throw e;
           }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the OK button — the Face Blend flow may not have completed. Cancel any active dialog in the UI before retrying.');
-          }
-          await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(2000);
-          // Assert the dialog closed — the OK commit is real once the dialog closes.
-          let dialogClosed = false;
-          for (let i = 0; i < 16; i++) {
-            await sleep(500);
-            const open = await shimAny.evaluate<number>(
-              `(() => [...document.querySelectorAll('[role="dialog"], .dialog, .os-panel, .os-dialog, .ns-dialog-panel')].filter(d => d.getBoundingClientRect().width > 50).length)()`,
-            );
-            if (typeof open === 'number' && open === 0) { dialogClosed = true; break; }
-          }
-          if (!dialogClosed) {
-            throw new OnshapeError('not_supported', 'Face Blend commit did not complete — the dialog is still open after ~8s post-OK click. Verify the result in the UI.', undefined, 'Inspect the feature tree and the returned screenshot; if the Face Blend dialog needs a different commit control, update the tool.');
-          }
-
-          // 7. verify a new feature appeared in the feature tree
-          const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
-          if (newFeatures.length === 0) {
-            throw new OnshapeError('not_supported', `Face blend committed but the feature tree shows no new feature (before: ${before.length}) — the blend may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the Face Blend dialog needs a different commit control, update the tool.');
-          }
-          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Face blend');
-          return { newFeatures, blendLabel: faceBlend.label, faceAName: faceASel.name, faceBName: faceBSel.name, radiusName: radiusField.name, trim: trimResult ?? null };
         }, { kind: 'write' });
 
-        const shot = await shimAny.captureScreenshot().catch(() => null);
-        const content: Array<{ type: 'image'; data: string; mimeType: 'image/png' } | { type: 'text'; text: string }> = [];
-        if (shot) content.push({ type: 'image', data: shot.base64, mimeType: 'image/png' });
-        const trimText = applied.trim?.found
-          ? `trim: ${applied.trim.checked ? 'on' : 'off'}${applied.trim.toggled ? ' (toggled)' : ' (unchanged)'}`
-          : 'trim: no matching checkbox/toggle found in the live UI (left unchanged)';
-        content.push({
-          type: 'text',
-          text: `face blend: faces "${applied.faceAName}" + "${applied.faceBName}" — radius ${radius} (via Face Blend control "${applied.blendLabel}", radius typed into "${applied.radiusName}", ${trimText}) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')}${shot ? ' (screenshot provided).' : ' — screenshot unavailable.'}`,
-        });
-        return { content };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `face blend: Side 1 "${applied.side1.entry}" picked at (${applied.side1.pick.x}, ${applied.side1.pick.y}) + Side 2 "${applied.side2.entry}" picked at (${applied.side2.pick.x}, ${applied.side2.pick.y}) — radius ${radius} (via Face blend control "${applied.blendLabel}", radius typed into "${applied.radiusName}", Trim type left at dialog default Walls) — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} — dialog closed and feature green.`,
+            },
+          ],
+        };
       },
     },
     {
       name: 'create_replace_face',
-      description: 'Replace a face with another face/entity.',
+      description:
+        'Replace a face of an EXISTING solid with a datum plane via CDP — creates a NEW "Replace face" feature (it does not re-create the part). ' +
+        'Flow: snapshot the feature tree → activate Replace Face via the Search tools palette → SELECT THE FACE in the 3D viewport (selectFaceAt: hover-confirm → one click → verified color/coverage change) and verify "Faces to replace" lists a Face of … → activate "Faces to replace with" and pick the template datum plane by clicking its feature-tree row (Top/Front/Right), verifying the field now lists "<Plane> plane" → commit OK only when enabled → poll for the dialog to close → verify a new feature appeared in the tree and is not in red/error state. ' +
+        'Faces in the tree are all labelled identically ("Face of Extrude 1"), so faces are picked by viewport pixel coordinates, never by label. ' +
+        'Coordinates are viewport-pixel, camera-dependent — pass the face position from the default view. ' +
+        'Best-effort: if the dialog cannot be opened, the face selection cannot be verified, the template plane does not register, or OK is disabled, the tool reports not_supported, cancels the dialog, and does NOT commit.',
       inputSchema: {
         type: 'object',
         properties: {
-          sourceFace: {
-            type: 'string',
-            description: 'Label of the face to replace (required). Resolved from the live DOM by label — never guessed.',
+          sourceFaceX: {
+            type: 'number',
+            description: 'Viewport-pixel X of the face to replace in the 3D viewport (default view, camera-dependent). Required.',
           },
-          replacement: {
+          sourceFaceY: {
+            type: 'number',
+            description: 'Viewport-pixel Y of the face to replace in the 3D viewport (default view, camera-dependent). Required.',
+          },
+          templatePlane: {
             type: 'string',
-            description: 'Label of the replacement face/entity (required). Resolved from the live DOM by label — never guessed. Must differ from sourceFace.',
+            enum: ['Top', 'Front', 'Right'],
+            description: 'Datum plane to replace the face with — picked by its feature-tree row (e.g. "Front"). Required.',
           },
         },
-        required: ['sourceFace', 'replacement'],
+        required: ['sourceFaceX', 'sourceFaceY', 'templatePlane'],
       },
       handler: async (args) => {
-        const sourceFace = asString(args.sourceFace, 'sourceFace');
-        const replacement = asString(args.replacement, 'replacement');
-        if (sourceFace === replacement) {
-          throw new OnshapeError('validation', `sourceFace and replacement must be different faces (both are "${sourceFace}")`, undefined, 'Pass two distinct face labels.');
+        const sourceFaceX = asNumber(args.sourceFaceX, 'sourceFaceX');
+        const sourceFaceY = asNumber(args.sourceFaceY, 'sourceFaceY');
+        const templatePlane = asString(args.templatePlane, 'templatePlane');
+        if (!['Top', 'Front', 'Right'].includes(templatePlane)) {
+          throw new OnshapeError('validation', `Unsupported templatePlane "${templatePlane}"`, undefined, 'Use "Top", "Front", or "Right" — the datum plane is picked from the feature tree.');
         }
 
         const applied = await schedule(async () => {
-          // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
           const beforeRaw = await shimAny.evaluate<string>(
             `(() => {
               const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
@@ -4931,302 +4992,263 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           let before: Array<{ id: string; name: string }> = [];
           try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
 
-          // 2. find + click the Replace control (live DOM — never guessed)
-          const replaceControl = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /replace.?face/.test(hay(el)));
-              const best = named[0] || els.filter(el => /replace/.test(hay(el)))[0] || null;
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!replaceControl || !replaceControl.x || !replaceControl.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Replace control — no button/menu item matching /replace/i found in the live DOM. Not guessing.', undefined, 'Inspect the open body/feature tab (Replace toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
-          }
-          await shimAny.clickAt(replaceControl.x, replaceControl.y);
-          await sleep(1200);
-
-          // 3. select the source face and the replacement face (live DOM by label — never guessed)
-          const selectFace = async (label: string, role: string): Promise<{ name: string }> => {
-            const found = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
-              `(() => {
-                const needle = ${JSON.stringify(label)}.toLowerCase();
-                const items = [...document.querySelectorAll('div.os-list-item[data-id], [role="option"], [role="menuitem"], button, [aria-label]')];
-                const nameOf = (i) => (i.querySelector('.os-list-item-name')?.textContent || i.textContent || i.getAttribute('aria-label') || '').trim();
-                const exact = items.find(i => nameOf(i).toLowerCase() === needle);
-                const best = exact || items.find(i => nameOf(i).toLowerCase().includes(needle));
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: nameOf(best).slice(0, 80) };
-              })()`,
-            );
-            if (!found || !found.x || !found.y) {
-              throw new OnshapeError('not_supported', `Could not locate ${role} "${label}" in the live DOM after activating the Replace control — the face-selection UI flow is unreliable in the browser. Not guessing.`, undefined, 'Take a screenshot to confirm the face label as it appears in the UI, then retry.');
-            }
-            await shimAny.clickAt(found.x, found.y);
-            await sleep(800);
-            return { name: found.name };
+          const readQueryList = async (paramId: string): Promise<string> => {
+            return (await shimAny.evaluate<string>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="replaceFace"] [data-parameter-id="${paramId}"] .os-param-query-list'); return el ? el.innerText.replace(/\\s+/g, ' ').trim() : ''; })()`,
+            )) ?? '';
           };
-          const sourceFaceSel = await selectFace(sourceFace, 'source face');
-          const replacementSel = await selectFace(replacement, 'replacement face/entity');
 
-          // 4. commit OK via the checkmark/OK control (never guessed)
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-              `(() => {
-                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-              })()`,
-            );
-          }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the OK button — the Replace Face flow may not have completed. Cancel any active dialog in the UI before retrying.');
-          }
+          let okClicked = false;
+          try {
+            await activateToolViaSearch(shimAny, 'Replace Face', 'Replace Face');
 
-          // 5. verify a new feature appeared in the feature tree
-          const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
-          if (newFeatures.length === 0) {
-            throw new OnshapeError('not_supported', `Replace Face committed but the feature tree shows no new feature (before: ${before.length}) — the replacement may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the Replace Face dialog needs a different commit control, update the tool.');
+            // 1. Select the face to replace in the viewport (hover-verified).
+            const pick = await selectFaceAt(shimAny, sourceFaceX, sourceFaceY, { maxAttempts: 6, searchRadiusPx: 22 });
+            let sourceEntry = '';
+            for (let i = 0; i < 10; i++) {
+              await sleep(700);
+              sourceEntry = await readQueryList('replaceFaces');
+              if (/Face of/i.test(sourceEntry)) break;
+            }
+            if (!/Face of/i.test(sourceEntry)) {
+              throw new OnshapeError('not_supported', `Face picked at (${pick.x}, ${pick.y}) but "Faces to replace" reads "${sourceEntry || '(empty)'}" — the selection did not register in the dialog. Not committing.`, undefined, 'Retry with coordinates on a visible face in the default view.');
+            }
+
+            // 2. Template: activate "Faces to replace with", then click the datum-plane
+            // tree row (the viewport plane glyph is unreliable; the tree row registers).
+            const tmplField = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="replaceFace"] [data-parameter-id="templateFace"] .os-param-query-list'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`) ?? null;
+            if (!tmplField) throw new OnshapeError('not_supported', 'Could not locate the "Faces to replace with" field. Not guessing.', undefined, 'Inspect the open Replace Face dialog.');
+            await shimAny.clickAt(tmplField.x, tmplField.y);
+            await sleep(600);
+            const planePos = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => { const el = [...document.querySelectorAll('div.os-list-item[data-id]')].find(e => (e.querySelector('.os-list-item-name')?.textContent || '').trim() === ${JSON.stringify(templatePlane)}); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width * 0.4), y: Math.round(r.y + r.height / 2) }; })()`) ?? null;
+            if (!planePos) throw new OnshapeError('not_supported', `Could not locate the "${templatePlane}" datum plane in the feature tree. Not guessing.`, undefined, 'Inspect the feature tree; the origin planes must be present.');
+            await shimAny.clickAt(planePos.x, planePos.y);
+            let templateEntry = '';
+            for (let i = 0; i < 10; i++) {
+              await sleep(700);
+              templateEntry = await readQueryList('templateFace');
+              if (new RegExp(templatePlane, 'i').test(templateEntry) && /plane/i.test(templateEntry)) break;
+            }
+            if (!(new RegExp(templatePlane, 'i').test(templateEntry) && /plane/i.test(templateEntry))) {
+              throw new OnshapeError('not_supported', `"Faces to replace with" reads "${templateEntry || '(empty)'}" after clicking the ${templatePlane} tree row — expected "${templatePlane} plane". Not committing.`, undefined, 'Inspect the open Replace Face dialog and retry.');
+            }
+
+            // 3. Commit OK — only when enabled.
+            const okState = await shimAny.evaluate<{ x: number; y: number; disabled: boolean } | null>(`(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="replaceFace"] .ns-dialog-button-ok'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), disabled: el.classList.contains('disabled') || el.hasAttribute('disabled') }; })()`) ?? null;
+            if (!okState) throw new OnshapeError('not_supported', 'Could not find the OK button in the Replace Face dialog. Cancel any active dialog before retrying.');
+            if (okState.disabled) throw new OnshapeError('not_supported', 'OK is disabled in the Replace Face dialog — the replacement is not valid for this face/plane combination. Not committing.', undefined, 'Try a different face or template plane.');
+            okClicked = true;
+            await shimAny.clickAt(okState.x, okState.y);
+            const closed = await waitForDialogClosed(shimAny, 40, 1000);
+            if (!closed) throw new OnshapeError('not_supported', 'Clicked OK but the Replace Face dialog did not close — the replacement may not have committed. Inspect the dialog before retrying.');
+
+            const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
+            if (newFeatures.length === 0) {
+              throw new OnshapeError('not_supported', `Replace Face committed but the feature tree shows no new feature (before: ${before.length}) — the replacement may not have applied. Verify the result in the UI.`, undefined, 'Inspect the feature tree.');
+            }
+            await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Replace Face');
+            return { newFeatures, sourceEntry, templateEntry, pickedAt: { x: pick.x, y: pick.y } };
+          } catch (e) {
+            if (!okClicked) {
+              const stillOpen = await shimAny.evaluate<boolean>(`(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="replaceFace"]'); return !!d && d.getBoundingClientRect().width > 50; })()`).catch(() => false);
+              if (stillOpen) await cancelOpenDialog(shimAny).catch(() => {});
+            }
+            throw e;
           }
-          await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Replace Face');
-          return { newFeatures, replaceLabel: replaceControl.label, sourceFaceName: sourceFaceSel.name, replacementFaceName: replacementSel.name };
         }, { kind: 'write' });
 
-        const shot = await shimAny.captureScreenshot().catch(() => null);
-        const content: Array<{ type: 'image'; data: string; mimeType: 'image/png' } | { type: 'text'; text: string }> = [];
-        if (shot) content.push({ type: 'image', data: shot.base64, mimeType: 'image/png' });
-        content.push({
-          type: 'text',
-          text: `replace face: source "${applied.sourceFaceName}" → replacement "${applied.replacementFaceName}" (via Replace control "${applied.replaceLabel}") — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')}${shot ? ' (screenshot provided).' : ' — screenshot unavailable.'}`,
-        });
-        return { content };
+        return {
+          content: [{
+            type: 'text',
+            text: `replace face: "${applied.sourceEntry}" picked at (${applied.pickedAt.x}, ${applied.pickedAt.y}) → "${applied.templateEntry}" — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} — dialog closed and feature green.`,
+          }],
+        };
       },
     },
     {
       name: 'create_modify_fillet',
       description:
-        'Modify an existing fillet — change its radius. ' +
-        'Flow: validate (filletLabel required, radius>0) → find the "Modify Fillet" control (resolved from the live DOM — never guessed) → click it → select the fillet matching filletLabel in the live DOM → find the radius field → type the new radius via insertText → commit OK → verify the fillet survives in the feature tree → screenshot. ' +
-        'This is a best-effort drive of an existing feature via CDP: the Modify Fillet control, the fillet selection and the radius field are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. ' +
-        'Side effect on the current Part Studio on success — the fillet is modified (the new radius value itself is NOT verifiable from the browser; confirm in the returned screenshot). ' +
-        'Best-effort: if the Modify Fillet control, the fillet selection, no editable radius field, or the commit control cannot be resolved, the tool reports not_supported and does NOT commit.',
+        'Create a Modify Fillet feature in the current Part Studio via CDP — changes the radius of an EXISTING fillet face (it does not edit the original Fillet feature in place). ' +
+        'Flow: snapshot the feature tree → activate "Modify fillet" via the Search tools palette (never toolbar-icon label matching) → verify the modifyFillet dialog with its "Fillet faces to modify" (faces) and radius fields → activate the faces field and pick a point ON AN EXISTING FILLET FACE in the 3D viewport (selectFaceAt, hover-verified) → verify the faces field lists a Face of … → type the new radius into the radius parameter → commit OK (only when enabled) → verify the dialog closed, a new Modify Fillet feature appeared in the tree, and it is not in red/error state. ' +
+        'faceX/faceY are viewport-pixel positions in the CURRENT (default) view, on a fillet face created by a prior Fillet feature — a sharp face or an edge does not satisfy "Fillet faces to modify". No zooming/panning between picking the coordinates and the call. ' +
+        'Side effect on the current Part Studio on success — a new Modify Fillet feature is created. ' +
+        'Best-effort: if the palette, the dialog, the face pick, the faces-field verification, the radius field, or the OK commit cannot be verified, the tool cancels the dialog (unless OK was clicked) and reports not_supported instead of committing an unverified modify fillet. Text-only result.',
       inputSchema: {
         type: 'object',
         properties: {
-          filletLabel: {
-            type: 'string',
-            description: 'Label of the existing fillet to modify (required). Resolved from the live DOM by label — never guessed.',
-          },
+          faceX: { type: 'number', description: 'Viewport-pixel X of a point ON AN EXISTING FILLET FACE (from a prior Fillet feature) — from the current default view. Required.' },
+          faceY: { type: 'number', description: 'Viewport-pixel Y of a point ON AN EXISTING FILLET FACE — from the current default view. Required.' },
           radius: {
             type: 'number',
-            description: 'New fillet radius to configure (must be > 0; e.g. 2). Typed via insertText into the live radius field — only when a field exists; if no editable radius field is found the tool does not guess.',
+            description: 'New fillet radius to configure (must be > 0; e.g. 4). Typed into the dialog radius parameter.',
           },
         },
-        required: ['filletLabel', 'radius'],
+        required: ['faceX', 'faceY', 'radius'],
       },
       handler: async (args) => {
-        const filletLabel = asString(args.filletLabel, 'filletLabel');
+        const faceX = asNumber(args.faceX, 'faceX');
+        const faceY = asNumber(args.faceY, 'faceY');
         const radius = asNumber(args.radius, 'radius', { positive: true });
 
         const applied = await schedule(async () => {
-          // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
-          const treeSnapshot = async () => {
-            const raw = await shimAny.evaluate<string>(
-              `(() => {
-                const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
-                const partsHeaderIndex = all.findIndex((el) => /^Parts/.test((el.textContent || '').trim()));
-                const scoped = partsHeaderIndex === -1 ? all : all.slice(0, partsHeaderIndex);
-                const out = [];
-                for (const el of scoped) {
-                  const id = el.dataset.id;
-                  if (!id) continue;
-                  if (id.endsWith('_node_id')) continue;
-                  const name = (el.querySelector('.os-list-item-name')?.textContent || '').trim() || (el.textContent || '').trim().slice(0, 80);
-                  if (!name || /^Parts/.test(name)) continue;
-                  out.push({ id, name });
-                }
-                return JSON.stringify(out);
-              })()`,
-            );
-            try { return raw ? (JSON.parse(String(raw)) as Array<{ id: string; name: string }>) : []; } catch { return []; }
-          };
-          const before = await treeSnapshot();
-
-          // 2. find + click the Modify Fillet control (live DOM — never guessed)
-          const modifyControl = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
+          // 1. snapshot the feature tree BEFORE activation (activation immediately
+          //    inserts a pending "Modify fillet N" row).
+          const beforeRaw = await shimAny.evaluate<string>(
             `(() => {
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /modify.{0,30}fillet|fillet.{0,30}modify/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!modifyControl || !modifyControl.x || !modifyControl.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Modify Fillet control — no button/menu item matching /modify.*fillet/i found in the live DOM. Not guessing.', undefined, 'Inspect the open body/feature tab (Modify Fillet toolbar button or context menu) or take a screenshot to see the expected flow, then update the tool.');
-          }
-          await shimAny.clickAt(modifyControl.x, modifyControl.y);
-          await sleep(1200);
-
-          // 3. select the fillet matching filletLabel (live DOM — never guessed)
-          const filletSel = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
-            `(() => {
-              const needle = ${JSON.stringify(filletLabel)}.toLowerCase();
-              const preexisting = ${JSON.stringify(before.map(f => f.name.toLowerCase()))};
-              const items = [...document.querySelectorAll('div.os-list-item[data-id]')];
-              const nameOf = (i) => (i.querySelector('.os-list-item-name')?.textContent || i.textContent || '').trim();
-              // exact match against the features that existed BEFORE the dialog opened (a Modify Fillet control click
-              // immediately adds a "Modify fillet 1" row to the tree, which must never be mistaken for the target fillet)
-              const exact = items.find(i => { const n = nameOf(i).toLowerCase(); return n === needle && preexisting.includes(n); });
-              if (!exact) return null;
-              const r = exact.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: nameOf(exact).slice(0, 80) };
-            })()`,
-          );
-          if (!filletSel || !filletSel.x || !filletSel.y) {
-            await cancelOpenDialog(shimAny);
-            throw new OnshapeError('not_supported', `Could not locate an existing fillet exactly matching "${filletLabel}" in the live DOM — the Modify Fillet control was activated but no matching pre-existing fillet row is present (the tree may have been empty or the label is wrong). Not guessing.`, undefined, 'Take a screenshot to confirm the exact fillet label as it appears in the UI and that it exists in the feature tree (an existing fillet is required), then retry.');
-          }
-          await shimAny.clickAt(filletSel.x, filletSel.y);
-          await sleep(800);
-
-          // 4. find the radius field, clear it, type, verify
-          const radiusStr = String(radius);
-          const radiusField = await typeIntoQuantityField(shimAny, 'radius|fillet', 'radius', radiusStr);
-
-          // 5. commit OK
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
+              const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
+              const partsHeaderIndex = all.findIndex((el) => /^Parts/.test((el.textContent || '').trim()));
+              const scoped = partsHeaderIndex === -1 ? all : all.slice(0, partsHeaderIndex);
+              const out = [];
+              for (const el of scoped) {
+                const id = el.dataset.id;
+                if (!id || id.endsWith('_node_id')) continue;
+                const name = (el.querySelector('.os-list-item-name')?.textContent || '').trim() || (el.textContent || '').trim().slice(0, 80);
+                if (!name || /^Parts/.test(name)) continue;
+                out.push({ id, name });
               }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+              return JSON.stringify(out);
             })()`,
           );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-              `(() => {
-                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-              })()`,
-            );
-          }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the OK button — the Modify Fillet flow may not have completed. Cancel any active dialog in the UI before retrying.');
-          }
-          await shimAny.clickAt(okPos.x, okPos.y);
-          await sleep(2000);
+          let before: Array<{ id: string; name: string }> = [];
+          try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
 
-          // 6. verify the commit actually happened — the dialog must CLOSE (a Modify Fillet row is created at dialog-open
-          // time, so tree membership alone proves nothing) AND the fillet must still exist (it was modified, not replaced)
-          const closed = await (async () => {
-            for (let i = 0; i < 14; i++) {
-              const open = await shimAny.evaluate<number>(`(() => [...document.querySelectorAll('.ns-dialog-panel, [role="dialog"]')].filter(d => d.getBoundingClientRect().width > 50).length)()`);
-              if (!open) return true;
+          const entryText = async (pid: string): Promise<string> => {
+            const v = await shimAny.evaluate<string | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="modifyFillet"] [data-parameter-id="${pid}"] .os-param-query-list-entry-text'); return el ? el.textContent.trim() : null; })()`,
+            ).catch(() => null);
+            return v ?? '';
+          };
+          const regenError = async (): Promise<string | null> => {
+            const t = await shimAny.evaluate<string | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="modifyFillet"] .ns-dialog-title'); return el ? (el.getAttribute('data-bs-original-title') || '') : null; })()`,
+            ).catch(() => null);
+            return t && /did not regenerate/i.test(t) ? t : null;
+          };
+
+          let okClicked = false;
+          try {
+            // 2. activate "Modify fillet" via the Search tools palette.
+            const modifyLabel = await activateToolViaSearch(shimAny, 'Modify fillet', 'Modify fillet');
+            const dialogReady = await shimAny.evaluate<boolean>(
+              `(() => { const d = document.querySelector('.ns-dialog-panel[feature-type="modifyFillet"]'); return !!d && d.getBoundingClientRect().width > 50 && !!d.querySelector('[data-parameter-id="faces"] .os-param-query-list') && !!d.querySelector('[data-parameter-id="radius"]'); })()`,
+            );
+            if (!dialogReady) throw new OnshapeError('not_supported', 'Search tools activated "Modify fillet" but no modifyFillet dialog with faces/radius fields opened. Not continuing unverified.', undefined, 'Inspect the open tab and retry.');
+
+            // 3. faces: activate the field, pick the fillet face in the viewport.
+            const faceFieldPos = await shimAny.evaluate<{ x: number; y: number } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="modifyFillet"] [data-parameter-id="faces"] .os-param-query-list'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5 || r.height < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
+            ) ?? null;
+            if (!faceFieldPos || !faceFieldPos.x || !faceFieldPos.y) throw new OnshapeError('not_supported', 'Could not locate the Modify Fillet "Fillet faces to modify" field. Not guessing.', undefined, 'Inspect the open Modify Fillet dialog.');
+            await shimAny.clickAt(faceFieldPos.x, faceFieldPos.y);
+            await sleep(600);
+            const pick = await selectFaceAt(shimAny, faceX, faceY, { maxAttempts: 6, searchRadiusPx: 22 });
+            let faceEntry = '';
+            for (let i = 0; i < 10; i++) {
               await sleep(700);
+              faceEntry = await entryText('faces');
+              if (faceEntry) break;
             }
-            return false;
-          })();
-          const after = await treeSnapshot();
-          const stillThere = after.some((f) => f.name.toLowerCase() === filletSel.name.toLowerCase() || f.name.toLowerCase() === filletLabel.toLowerCase());
-          if (!closed || !stillThere) {
-            await cancelOpenDialog(shimAny);
-            throw new OnshapeError('not_supported', `Modify commit did not complete — dialog open: ${!closed}, fillet still present: ${stillThere}. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the Modify Fillet dialog needs a different commit control, update the tool.');
+            if (!faceEntry || !/face/i.test(faceEntry)) {
+              throw new OnshapeError('not_supported', `Face picked at (${pick.x}, ${pick.y}) but the "Fillet faces to modify" field reads "${faceEntry || '(empty)'}" — the selection did not register (the point may be on a sharp face or an edge, not a fillet face). Not committing.`, undefined, 'Retry with a point visibly ON an existing fillet face in the default view.');
+            }
+
+            // 4. new radius into the radius parameter.
+            const radiusField = await typeIntoQuantityField(shimAny, 'radius|fillet', 'radius', String(radius), 'radius');
+
+            // 5. pre-OK regen check — an un-modifiable selection reports here.
+            await sleep(1200);
+            const err = await regenError();
+            if (err) throw new OnshapeError('not_supported', `Modify Fillet dialog reports a regen error before commit: ${err} — not committing an invalid modify fillet.`, undefined, 'Pick an existing fillet face and retry.');
+
+            // 6. commit OK — only when enabled.
+            const okState = await shimAny.evaluate<{ x: number; y: number; disabled: boolean } | null>(
+              `(() => { const el = document.querySelector('.ns-dialog-panel[feature-type="modifyFillet"] .ns-dialog-button-ok'); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width < 5) return null; return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), disabled: el.classList.contains('disabled') || el.hasAttribute('disabled') }; })()`,
+            ) ?? null;
+            if (!okState) throw new OnshapeError('not_supported', 'Could not find the OK button in the Modify Fillet dialog. Cancel any active dialog before retrying.');
+            if (okState.disabled) throw new OnshapeError('not_supported', 'OK is disabled in the Modify Fillet dialog — the fillet-face selection is not ready to commit. Not committing.', undefined, 'Inspect the open Modify Fillet dialog and retry.');
+            okClicked = true;
+            await shimAny.clickAt(okState.x, okState.y);
+            let closed = await waitForDialogClosed(shimAny);
+            if (!closed) {
+              await shimAny.clickAt(okState.x, okState.y);
+              closed = await waitForDialogClosed(shimAny);
+            }
+            if (!closed) throw new OnshapeError('not_supported', 'Clicked OK but the Modify Fillet dialog did not close — the modify fillet may not have committed. Inspect the dialog before retrying.');
+
+            // 7. verify a new feature appeared and is green.
+            const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
+            if (newFeatures.length === 0) {
+              throw new OnshapeError('not_supported', `Modify Fillet committed but the feature tree shows no new feature (before: ${before.length}) — the modify fillet may not have applied.`, undefined, 'Inspect the feature tree before retrying.');
+            }
+            await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Modify Fillet');
+            return { newFeatures, modifyLabel, faceEntry, radiusName: radiusField.name, pickedAt: { x: pick.x, y: pick.y } };
+          } catch (e) {
+            if (!okClicked) {
+              const stillOpen = await shimAny.evaluate<boolean>(
+                `(() => !!document.querySelector('.ns-dialog-panel[feature-type="modifyFillet"]'))()`,
+              ).catch(() => false);
+              if (stillOpen) await cancelOpenDialog(shimAny).catch(() => {});
+            }
+            throw e;
           }
-          return { modifyControlLabel: modifyControl.label, filletName: filletSel.name, radiusName: radiusField.name, beforeCount: before.length, afterCount: after.length };
         }, { kind: 'write' });
 
-        const shot = await shimAny.captureScreenshot().catch(() => null);
-        const content: Array<{ type: 'image'; data: string; mimeType: 'image/png' } | { type: 'text'; text: string }> = [];
-        if (shot) content.push({ type: 'image', data: shot.base64, mimeType: 'image/png' });
-        content.push({
-          type: 'text',
-          text: `modify fillet: "${applied.filletName}" — radius ${radius} (via Modify Fillet control "${applied.modifyControlLabel}", radius typed into "${applied.radiusName}") — fillet still present in feature tree (${applied.beforeCount} → ${applied.afterCount} items)${shot ? ' (screenshot provided).' : ' — screenshot unavailable.'} Note: the new radius value itself is NOT verifiable from the browser — confirm in the screenshot/UI.`,
-        });
-        return { content };
+        return {
+          content: [{
+            type: 'text',
+            text: `modify fillet: face "${applied.faceEntry}" picked at (${applied.pickedAt.x}, ${applied.pickedAt.y}) — radius ${radius} (via Modify Fillet control "${applied.modifyLabel}", radius typed into "${applied.radiusName}") — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} — dialog closed and feature green.`,
+          }],
+        };
       },
     },
     {
       name: 'create_transform',
       description:
-        'Transform faces/bodies/features to the positions defined by vertices or mate connectors. ' +
-        'Flow: validate (sourceLabel + targetLabel required, operation in new|add|remove|intersect, default "new") → find the Transform control (resolved empirically from the live DOM — never guessed) → click it → select the source (sourceLabel) and the target (targetLabel) in the live DOM → choose the operation → commit OK → verify a new feature in the tree → screenshot. ' +
-        'This is a best-effort drive of an existing 3D feature via CDP: the Transform control, the source/target selection and the operation control are all resolved from live DOM coordinates at call time — zoom/pan or UI-state changes between tool calls can invalidate them. ' +
-        'Side effect on the current Part Studio on success — the transform is applied to the body (exact vertex/connector scope NOT verifiable from the browser; confirm in the returned screenshot). ' +
-        'Best-effort: if the Transform control, the source or target selection, the operation control, or the OK commit cannot be resolved, the tool reports not_supported and does NOT commit.',
+        'Create a Transform feature in the current Part Studio via CDP — transforms/copies the named part by a fixed XYZ offset. ' +
+        'Flow: activate Transform via the Search-tools palette → select the part (sourceLabel) in the Parts section to populate "Entities to transform or copy" → set the transform type to "Translate by XYZ" → type dx/dy/dz → optionally check "Copy part" → commit OK → verify a new green Transform feature in the tree and that the dialog closed. ' +
+        'This is the only Transform mode whose parameters are all DOM-editable (line/distance/rotate/scale/mate-connector modes need viewport geometry picks, which this tool does not guess). ' +
+        'Text-only result; no screenshot is returned.',
       inputSchema: {
         type: 'object',
         properties: {
           sourceLabel: {
             type: 'string',
-            description: 'Label of the face/body/feature to transform (required). Resolved from the live DOM by label — never guessed.',
+            description: 'Label of the part to transform in the tree Parts section (e.g. "Part 1"). Resolved by exact label match in the Parts section.',
           },
-          targetLabel: {
+          mode: {
             type: 'string',
-            description: 'Label of the target vertex/connector whose position defines the transform (required). Resolved from the live DOM by label — never guessed.',
+            enum: ['translate_xyz'],
+            description: 'Transform mode. Only "translate_xyz" is supported: the other dialog modes (line, distance, rotate, scale, mate connectors) require viewport geometry picks.',
           },
-          operation: {
-            type: 'string',
-            enum: ['new', 'add', 'remove', 'intersect'],
-            description: 'Transform operation to configure ("new" | "add" | "remove" | "intersect"), default "new". A matching operation control is resolved from the live DOM after the Transform control is activated and clicked; if no such control is found the tool reports not_supported rather than committing an unverified operation.',
+          dx: { type: 'number', description: 'Translation along X (in the document unit).' },
+          dy: { type: 'number', description: 'Translation along Y (in the document unit).' },
+          dz: { type: 'number', description: 'Translation along Z (in the document unit).' },
+          copyPart: {
+            type: 'boolean',
+            description: 'Check "Copy part" (duplicate the part at the offset instead of moving the original). Default false.',
           },
         },
-        required: ['sourceLabel', 'targetLabel'],
+        required: ['sourceLabel', 'dx', 'dy', 'dz'],
       },
       handler: async (args) => {
         const sourceLabel = asString(args.sourceLabel, 'sourceLabel');
-        const targetLabel = asString(args.targetLabel, 'targetLabel');
-        const operation = asString(args.operation ?? 'new', 'operation');
-        if (!['new', 'add', 'remove', 'intersect'].includes(operation)) {
-          throw new OnshapeError('validation', `Unsupported operation "${operation}"`, undefined, 'Use "new", "add", "remove" or "intersect".');
+        const mode = asString(args.mode ?? 'translate_xyz', 'mode');
+        if (mode !== 'translate_xyz') {
+          throw new OnshapeError('validation', `Unsupported mode "${mode}"`, undefined, 'Use "translate_xyz".');
         }
+        const dx = asNumber(args.dx, 'dx');
+        const dy = asNumber(args.dy, 'dy');
+        const dz = asNumber(args.dz, 'dz');
+        if (dx === 0 && dy === 0 && dz === 0) {
+          throw new OnshapeError('validation', 'dx, dy and dz cannot all be zero', undefined, 'Give at least one non-zero translation component.');
+        }
+        const copyPart = args.copyPart === undefined ? false : asBool(args.copyPart, 'copyPart');
 
         const applied = await schedule(async () => {
+          const fail = async (msg: string, hint?: string): Promise<never> => {
+            await cancelOpenDialog(shimAny);
+            throw new OnshapeError('not_supported', msg, undefined, hint);
+          };
           // 1. snapshot the feature tree (scoped to the feature list, excluding the Parts section)
           const beforeRaw = await shimAny.evaluate<string>(
             `(() => {
@@ -5248,128 +5270,148 @@ export function makeBodyTools(shimAny: typeof shim, schedule: ScheduleFn): ToolS
           let before: Array<{ id: string; name: string }> = [];
           try { before = beforeRaw ? JSON.parse(String(beforeRaw)) : []; } catch { before = []; }
 
-          // 2. resolve + click the Transform control (never guessed)
-          const transformCtl = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], a, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => /transform/.test(hay(el)));
-              const best = named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!transformCtl || !transformCtl.x || !transformCtl.y) {
-            throw new OnshapeError('not_supported', 'Could not locate the Transform control — no button/menu item matching /transform/i found in the live DOM. Not guessing.', undefined, 'Inspect the open body/feature tab (Transform toolbar button or feature dialog) or take a screenshot to see the expected flow, then update the tool.');
+          // 2. activate Transform via the Search-tools palette (live DOM, never a guessed toolbar icon)
+          let transformLabel = '';
+          try {
+            transformLabel = await activateToolViaSearch(shimAny, 'Transform', 'create_transform');
+          } catch (e) {
+            await cancelOpenDialog(shimAny);
+            throw e;
           }
-          await shimAny.clickAt(transformCtl.x, transformCtl.y);
-          await sleep(1200);
-
-          // 3. select the source (sourceLabel) and the target (targetLabel) in the live DOM (never guessed)
-          const selectLabel = async (label: string, kind: 'source' | 'target'): Promise<string> => {
-            const el = await shimAny.evaluate<{ x: number; y: number; name: string } | null>(
-              `(() => {
-                const needle = ${JSON.stringify(label)}.toLowerCase();
-                const items = [...document.querySelectorAll('div.os-list-item[data-id], [role="option"], [role="menuitem"], button, [aria-label]')];
-                const nameOf = (i) => (i.querySelector('.os-list-item-name')?.textContent || i.textContent || i.getAttribute('aria-label') || '').trim();
-                const exact = items.find(i => nameOf(i).toLowerCase() === needle);
-                const best = exact || items.find(i => nameOf(i).toLowerCase().includes(needle));
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), name: nameOf(best).slice(0, 80) };
-              })()`,
-            );
-            if (!el || !el.x || !el.y) {
-              throw new OnshapeError('not_supported', `Could not locate the ${kind} "${label}" in the live DOM after activating the Transform control — the ${kind === 'source' ? 'face/body/feature' : 'vertex/connector'} selection UI flow is unreliable in the browser. Not guessing.`, undefined, `Take a screenshot to confirm the ${kind} label as it appears in the UI, then retry.`);
-            }
-            await shimAny.clickAt(el.x, el.y);
-            await sleep(800);
-            return el.name;
-          };
-
-          const sourceName = await selectLabel(sourceLabel, 'source');
-          const targetName = await selectLabel(targetLabel, 'target');
-
-          // 4. choose the requested operation (never guessed)
-          const operationControl = await shimAny.evaluate<{ x: number; y: number; label: string } | null>(
-            `(() => {
-              const needle = ${JSON.stringify(operation.toLowerCase())};
-              const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"], [role="menuitem"], [role="tab"], [role="radio"], label, [aria-label]')];
-              const hay = (el) => [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
-              const named = els.filter(el => hay(el).includes(needle));
-              const exact = named.find(el => {
-                const t = (el.textContent || '').trim().toLowerCase();
-                return t === needle || (el.getAttribute('aria-label') || '').trim().toLowerCase() === needle;
-              });
-              const best = exact || named[0];
-              if (!best) return null;
-              const r = best.getBoundingClientRect();
-              if (r.width < 5 || r.height < 5) return null;
-              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), label: (best.textContent || best.getAttribute('aria-label') || '').trim().slice(0, 60) };
-            })()`,
-          );
-          if (!operationControl || !operationControl.x || !operationControl.y) {
-            throw new OnshapeError('not_supported', `Could not locate an operation control matching "${operation}" in the live DOM. Not committing an unverified operation.`, undefined, 'Inspect the open Transform dialog — the requested operation may need a radio/menu item the browser cannot resolve — then update the tool.');
+          const dialogText = await shimAny.evaluate<string>(`(() => { const d=[...document.querySelectorAll('.ns-dialog-panel')].find(p=>p.getBoundingClientRect().width>50); return d ? d.innerText : ''; })()`);
+          if (!/Entities to transform or copy/.test(dialogText || '')) {
+            await fail('Transform dialog opened but does not show "Entities to transform or copy" — unexpected dialog state. Not committing.', 'Inspect the open Transform dialog, then update the tool.');
           }
-          await shimAny.clickAt(operationControl.x, operationControl.y);
-          await sleep(600);
 
-          // 5. commit OK
-          let okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-            `(() => {
-              const use = [...document.querySelectorAll('use[href="#svg-icon-ok-button"]')][0];
-              if (!use) return null;
-              let el = use;
-              while (el && el.tagName !== 'BODY') {
-                if (el.tagName === 'DIV' && /button-ok/i.test(String(el.className || ''))) break;
-                el = el.parentElement;
-              }
-              if (!el || el.tagName === 'BODY') return null;
-              const r = el.getBoundingClientRect();
-              if (r.width < 5) return null;
+          // 3. activate the Entities query list, then click the named part row in the Parts section
+          const entitiesPos = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => {
+            const host = [...document.querySelectorAll('[data-parameter-id="entities"]')][0];
+            const target = host?.querySelector('.os-param-query-list-label') || host;
+            if (!target) return null;
+            const r = target.getBoundingClientRect();
+            if (r.width < 5 || r.height < 5) return null;
+            return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+          })()`) ?? null;
+          if (!entitiesPos) await fail('Could not locate the "Entities to transform or copy" field in the Transform dialog.');
+          await shimAny.clickAt(entitiesPos!.x, entitiesPos!.y);
+          await sleep(800);
+          const partRow = await clickTreePartRow(shimAny, sourceLabel);
+          if (!partRow) await fail(`Could not resolve the part "${sourceLabel}" in the Parts section — check the exact part name in the tree.`);
+          await shimAny.clickAt(partRow!.x, partRow!.y);
+          await sleep(900);
+          const entitiesText = await shimAny.evaluate<string>(`(() => { const host=[...document.querySelectorAll('[data-parameter-id="entities"]')].pop(); return host ? host.innerText : ''; })()`);
+          if (!(entitiesText || '').includes(sourceLabel)) {
+            await fail(`The "Entities to transform or copy" field does not list "${sourceLabel}" after clicking the part row — not committing an unconfigured transform.`);
+          }
+
+          // 4. set the transform type to "Translate by XYZ" via the enum dropdown
+          const enumPos = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => {
+            const host = [...document.querySelectorAll('[data-parameter-id="transformType"]')].pop();
+            if (!host) return null;
+            const r = host.getBoundingClientRect();
+            if (r.width < 5 || r.height < 5) return null;
+            return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+          })()`) ?? null;
+          if (!enumPos) await fail('Could not locate the transform-type selector in the Transform dialog.');
+          await shimAny.clickAt(enumPos!.x, enumPos!.y);
+          await sleep(900);
+          let xyzPos: { x: number; y: number } | null = null;
+          for (let attempt = 0; attempt < 6 && !xyzPos; attempt++) {
+            xyzPos = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => {
+              const row = [...document.querySelectorAll('.osx-select-choices-row')].find(e => (e.textContent || '').trim() === 'Translate by XYZ');
+              if (!row) return null;
+              const r = row.getBoundingClientRect();
+              if (r.width < 5 || r.height < 5) return null;
               return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-            })()`,
-          );
-          if (!okPos || !okPos.x || !okPos.y) {
-            okPos = await shimAny.evaluate<{ x: number; y: number } | null | undefined>(
-              `(() => {
-                const els = [...document.querySelectorAll('.tool.is-activatable.is-button, button, [role="button"]')].filter(el => {
-                  const t = (el.textContent || '').trim().toLowerCase();
-                  return /^(ok|apply|done)$/.test(t);
-                });
-                const best = els[0];
-                if (!best) return null;
-                const r = best.getBoundingClientRect();
-                if (r.width < 5 || r.height < 5) return null;
-                return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-              })()`,
-            );
+            })()`) ?? null;
+            if (!xyzPos) await sleep(500);
           }
-          if (!okPos || !okPos.x || !okPos.y) {
-            throw new OnshapeError('not_supported', 'Could not find the OK button — the Transform flow may not have completed. Cancel any active dialog in the UI before retrying.');
+          if (!xyzPos) await fail('Could not find the "Translate by XYZ" option in the transform-type dropdown.');
+          await shimAny.clickAt(xyzPos!.x, xyzPos!.y);
+          await sleep(900);
+          const typeText = await shimAny.evaluate<string>(`(() => { const host=[...document.querySelectorAll('[data-parameter-id="transformType"]')].pop(); return host ? host.innerText : ''; })()`);
+          if (!/Translate by XYZ/.test(typeText || '')) {
+            await fail(`Transform type reads "${(typeText || '').trim()}" after choosing "Translate by XYZ" — not committing a wrong mode.`);
           }
 
-          // 6. verify the feature tree shows a new feature
+          // 5. type dx/dy/dz into the quantity inputs scoped by data-parameter-id
+          const setQuantity = async (paramId: string, value: number): Promise<void> => {
+            const target = String(value);
+            const located = await shimAny.evaluate<boolean>(`(() => {
+              const host = [...document.querySelectorAll('[data-parameter-id="${paramId}"]')].pop();
+              const inp = host?.querySelector('input.os-param-number, input[type="number"]');
+              if (!inp) return false;
+              inp.focus();
+              inp.value = '';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              return true;
+            })()`);
+            if (!located) await fail(`No editable quantity input found for parameter "${paramId}" in the Transform dialog.`);
+            await shimAny.insertText(target);
+            await sleep(400);
+            const readBack = await shimAny.evaluate<string>(`(() => { const host=[...document.querySelectorAll('[data-parameter-id="${paramId}"]')].pop(); const inp=host?.querySelector('input.os-param-number, input[type="number"]'); return inp ? String(inp.value) : ''; })()`);
+            if (!String(readBack || '').includes(target)) {
+              await fail(`Parameter "${paramId}" reads "${readBack}" after typing "${target}" — the value did not take effect. Not committing a wrong transform.`);
+            }
+          };
+          await setQuantity('dx', dx);
+          await setQuantity('dy', dy);
+          await setQuantity('dz', dz);
+
+          // 6. optionally check "Copy part" (the checkbox input itself is 0px wide — click its label/host)
+          if (copyPart) {
+            const box = await shimAny.evaluate<{ x: number; y: number; checked: boolean } | null>(`(() => {
+              const host = [...document.querySelectorAll('[data-parameter-id="makeCopy"]')].pop();
+              const inp = host?.querySelector('input[type="checkbox"]');
+              if (!host || !inp) return null;
+              const label = host.querySelector('label') || host;
+              const r = label.getBoundingClientRect();
+              if (r.width < 5 || r.height < 5) return null;
+              return { x: Math.round(r.x + r.width * 0.3), y: Math.round(r.y + r.height / 2), checked: inp.checked };
+            })()`) ?? null;
+            if (!box) await fail('Could not locate the "Copy part" checkbox in the Transform dialog.');
+            if (!box!.checked) {
+              await shimAny.clickAt(box!.x, box!.y);
+              await sleep(600);
+              const afterChecked = await shimAny.evaluate<boolean>(`(() => { const host=[...document.querySelectorAll('[data-parameter-id="makeCopy"]')].pop(); return !!host?.querySelector('input[type="checkbox"]')?.checked; })()`);
+              if (!afterChecked) await fail('Clicked "Copy part" but the checkbox did not become checked — not committing a wrong transform.');
+            }
+          }
+
+          // 7. commit OK — refuse if the OK button is disabled
+          const okPos = await shimAny.evaluate<{ x: number; y: number } | null>(`(() => {
+            const ok = [...document.querySelectorAll('.ns-dialog-button-ok')].find(e => e.getBoundingClientRect().width > 10);
+            if (!ok || /disabled/.test(String(ok.className || '')) || ok.getAttribute('aria-disabled') === 'true') return null;
+            const r = ok.getBoundingClientRect();
+            return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+          })()`) ?? null;
+          if (!okPos) await fail('The Transform dialog OK button is disabled/missing — the transform is not fully configured. Not committing.');
+          await shimAny.clickAt(okPos!.x, okPos!.y);
+
+          // 8. verify: dialog closed, a new Transform feature appeared, and it is not red
+          const closed = await waitForDialogClosed(shimAny);
+          if (!closed) await fail('Transform OK clicked but the dialog did not close — the commit did not complete.');
           const newFeatures = await waitForNewFeatures(shimAny, new Set(before.map((f) => f.id)));
           if (newFeatures.length === 0) {
-            throw new OnshapeError('not_supported', `Transform committed but the feature tree shows no new feature (before: ${before.length}) — verification is not observable from the browser. Verify the result in the UI.`, undefined, 'Inspect the feature tree and the returned screenshot; if the Transform dialog needs a different commit control, update the tool.');
+            await fail(`Transform committed but the feature tree shows no new feature (before: ${before.length}) — verification is not observable from the browser.`);
           }
           await assertFeatureNotRed(shimAny, newFeatures.map((f) => f.name), 'Transform');
-          return { newFeatures, transformLabel: transformCtl.label, sourceName, targetName, operationLabel: operationControl.label };
+          const transformFeatures = newFeatures.filter((f) => /^Transform/i.test(f.name));
+          if (transformFeatures.length === 0) {
+            await fail(`New feature(s) appeared (${newFeatures.map((f) => f.name).join(', ')}) but none is a Transform feature.`);
+          }
+          return { transformLabel, sourceName: sourceLabel, dx, dy, dz, copyPart, newFeatures: transformFeatures };
         }, { kind: 'write' });
 
-        const shot = await shimAny.captureScreenshot().catch(() => null);
-        const content: Array<{ type: 'image'; data: string; mimeType: 'image/png' } | { type: 'text'; text: string }> = [];
-        if (shot) content.push({ type: 'image', data: shot.base64, mimeType: 'image/png' });
-        content.push({
-          type: 'text',
-          text: `transform: source "${applied.sourceName}" → target "${applied.targetName}" — operation "${operation}" (via Transform control "${applied.transformLabel}", operation "${applied.operationLabel}") — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')}${shot ? ' (screenshot provided).' : ' — screenshot unavailable.'}`,
-        });
-        return { content };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `transform: "${applied.sourceName}" translated by (${applied.dx}, ${applied.dy}, ${applied.dz}) via "${applied.transformLabel}" / Translate by XYZ${applied.copyPart ? ' with Copy part' : ''} — new feature(s) in feature tree: ${applied.newFeatures.map((f) => f.name).join(', ')} (dialog closed, feature not in error state).`,
+            },
+          ],
+        };
       },
-    },
+    }
   ];
 }

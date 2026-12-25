@@ -17,6 +17,14 @@ import type { ToolSpec, ContentBlock } from './toolTypes';
 export const SERVER_NAME = 'onshape-automation-mcp';
 export const SERVER_VERSION = '0.1.0';
 
+/** Sent to the client on connect, so the assistant knows when and how to use this server. */
+export const SERVER_INSTRUCTIONS = `Use this server for any work in the user's Onshape documents, instead of driving a browser yourself.
+Start with open_page and a document link; ask the user for the link if you do not have one.
+Prefer FeatureScript: read_feature_studio for the version lines, write_feature_studio, fix what it reports, then insert_custom_feature in a Part Studio. Give lists and geometry selections a default in the code.
+To change sizes, use edit_custom_feature. After changing code, open the Part Studio and call get_featurescript_notices: writing only checks the code itself.
+Take a screenshot only to check shape or placement. Only change documents the user asked you to change.
+If Onshape is signed out, ask the user to run "bun run login" in the server's folder. Never ask for their password.`;
+
 export interface ToolContext {
   tools: ToolSpec[];
   toolMap: Map<string, ToolSpec>;

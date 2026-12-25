@@ -2,7 +2,7 @@ import http from 'node:http';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { SERVER_NAME, SERVER_VERSION, buildTools, executeTool, type ToolContext } from './registry';
+import { SERVER_INSTRUCTIONS, SERVER_NAME, SERVER_VERSION, buildTools, executeTool, type ToolContext } from './registry';
 
 /**
  * HTTP entrypoint — stateless MCP Streamable HTTP server.
@@ -27,7 +27,7 @@ const ctx: ToolContext = buildTools();
 function makeServer(): Server {
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
-    { capabilities: { tools: {} } },
+    { capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: ctx.tools.map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),

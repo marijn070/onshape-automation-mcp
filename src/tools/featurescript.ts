@@ -12,6 +12,7 @@ interface Param { id: string; label: string; kind: 'text' | 'checkbox' | 'other'
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const js = (value: unknown) => JSON.stringify(value);
 
+const SIGNED_OUT = '__signed_out__';
 const TABS = `[...document.querySelectorAll('.os-tab-bar-tab')]`;
 const TAB_NAME = `((t) => (t.querySelector('.os-tab-name')?.textContent || '').trim())`;
 const FEATURES = `[...document.querySelectorAll('div.os-list-item[data-id]')]`;
@@ -47,12 +48,15 @@ async function clickElement(shim: Shim, element: string, what: string, double = 
 const tabNames = async (shim: Shim) => (await shim.evaluate<string[]>(`${TABS}.map(${TAB_NAME})`)) ?? [];
 
 async function waitForActiveTab(shim: Shim): Promise<string> {
-  return waitFor<string>(shim, `(() => {
+  const tab = await waitFor<string>(shim, `(() => {
+    if (location.pathname.startsWith('/signin')) return ${js(SIGNED_OUT)};
     const tab = document.querySelector('.os-tab-bar-tab.active');
     if (!tab) return null;
     const ready = ${EDITOR} || ${FEATURES}.length > 0 || !/partstudio|featurestudio|feature-studio/.test(tab.dataset.iconSrc || '');
     return ready ? ${TAB_NAME}(tab) : null;
-  })()`, 'the document tab to load', 45_000);
+  })()`, 'a document tab to load (is a document open? use open_page with its link)', 45_000);
+  if (tab === SIGNED_OUT) throw new OnshapeError('auth', 'Onshape is signed out. Ask the user to run "bun run login" in the folder of this server.');
+  return tab;
 }
 
 async function openTab(shim: Shim, name: string): Promise<void> {

@@ -8,6 +8,7 @@
     "bun": ">=1.2"
   },
   "scripts": {
+    "login": "bun run scripts/login.ts",
     "start": "bun run src/server.ts",
     "dev": "bun --watch run src/server.ts",
     "typecheck": "bunx tsc --noEmit",

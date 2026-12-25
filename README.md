@@ -2,7 +2,7 @@
 
 Browser-based Onshape MCP automator: exposes [Model Context Protocol](https://modelcontextprotocol.io/) tools that act on your own logged-in Onshape session — no public-API quota, no keys.
 
-Every tool in this project drives the Onshape web app **through the logged-in Chrome tab** via Chrome DevTools Protocol (CDP): keystrokes, clicks, DOM reads, and `Runtime.evaluate`. **CDP is the primary mechanism.** Only a handful of tools use Onshape's internal v14 app API directly — and those are all listed in the [Architecture](#architecture) section below. The MCP never reads cookies, never logs in, never touches the public v9/v8 API.
+Every tool in this project drives the Onshape web app **through the logged-in Chrome tab** via Chrome DevTools Protocol (CDP): keystrokes, clicks, DOM reads, and `Runtime.evaluate`. **CDP is the primary mechanism.** Only a handful of tools use Onshape's internal v14 app API directly — and those are all listed in the [Architecture](#architecture) section below. It only signs in for you if you set `ONSHAPE_LOGIN` and `ONSHAPE_PASSWORD`, and never touches the public v9/v8 API. `create_document` reads the page's XSRF cookie.
 
 > **Not an API wrapper.** This is a single-user, single-tab automator that drives your own account through your own browser — not a scraping tool, not a public-document extractor.
 
@@ -54,7 +54,7 @@ logged-in tab (cad.onshape.com)
 
 ## Status
 
-**61 tools registered — `tsc --noEmit` clean.**
+**75 tools registered.**
 
 | Category | Tools | Count |
 |----------|-------|-------|
@@ -83,11 +83,38 @@ bun run start:http   # HTTP on :8471 (POST /mcp, GET /health)
 bun run typecheck
 ```
 
-### 3. Drive a logged-in tab
+### 3. Sign in once
 
-Start any Chromium with remote debugging (e.g. `--remote-debugging-port=9222`), open `cad.onshape.com`, sign in manually. The automator never logs in — you own the session.
+```bash
+bun run login
+```
 
-Heads-up about the CDP tab scan: the default tab lookup matches the first page whose URL contains `cad.onshape.com`. If you have several, set `ONSHAPE_AUTOMATION_TAB` explicitly (from `http://127.0.0.1:9222/json/list`).
+This opens a visible window with its own profile (`~/.onshape-automation-chrome`). Sign in yourself; the window closes when it is done. After that the server starts the same profile without a window, so it cannot take focus from what you are doing. Run it again when Onshape signs you out.
+
+The background browser keeps running after the server stops. While it runs, other programs on this computer can control it through its local debugging port.
+
+To drive a browser you started yourself, set `ONSHAPE_AUTOMATION_CDP_PORT` to its remote debugging port. If it has several Onshape tabs, also set `ONSHAPE_AUTOMATION_TAB` (see `http://127.0.0.1:<port>/json/list`).
+
+## FeatureScript
+
+Writing a part as code needs no screenshots or pixel positions, so it is the most exact and the cheapest way to work.
+
+| Tool | Purpose |
+|---|---|
+| `open_page` | Open a document link, switch tabs |
+| `create_feature_studio` | Add a code tab |
+| `read_feature_studio`, `write_feature_studio` | Read or replace the code; writing returns errors with line numbers |
+| `get_featurescript_notices` | Errors, warnings and `println` output |
+| `insert_custom_feature`, `edit_custom_feature` | Use the feature in a Part Studio and check that it builds |
+
+These tools only use the visible interface, not Onshape's internal API. They can set text, number and checkbox parameters. Lists and geometry selections need a default in the code.
+
+Every tool description takes up space in the AI client. This selection is about 5,000 characters instead of 130,000:
+
+```bash
+ONSHAPE_AUTOMATION_IMAGES=on-request
+ONSHAPE_AUTOMATION_TOOLS=open_page,create_feature_studio,read_feature_studio,write_feature_studio,get_featurescript_notices,insert_custom_feature,edit_custom_feature,get_features,get_parts,delete_feature,take_screenshot
+```
 
 ## Recording an interaction trace
 
@@ -119,6 +146,12 @@ Caveats:
 | Variable | Required | Purpose |
 |---|---|---|
 | `ONSHAPE_AUTOMATION_TAB` | no | Explicit tab id to drive. If unset, the first `cad.onshape.com` tab is used. |
+| `ONSHAPE_AUTOMATION_TOOLS` | no | Comma-separated list of tools to expose (default: all). |
+| `ONSHAPE_AUTOMATION_IMAGES` | no | `on-request` returns images only from `take_screenshot`. |
+| `ONSHAPE_AUTOMATION_CHROME` | no | Browser to run (default: Chromium or Chrome from `PATH`). |
+| `ONSHAPE_AUTOMATION_PROFILE` | no | Profile folder (default `~/.onshape-automation-chrome`). |
+| `ONSHAPE_AUTOMATION_CDP_PORT` | no | Use an already running browser on this debugging port. |
+| `ONSHAPE_LOGIN`, `ONSHAPE_PASSWORD` | no | If both are set, the server fills in the sign-in form itself. `bun run login` avoids storing a password. |
 | `ONSHAPE_USER_ID` | yes for the 6 direct v14 tools (`list_documents`, `get_document`, `list_workspaces`, `find_part_studios`, `get_unit_info`, `create_document`) and for the 8 shortcut-resolution fallback tools | Your Onshape user id (24-char lowercase, `[a-z0-9]{24}`). Falls back to DOM resolution (`document.title`) for `list_documents`; raises a clear error if neither works. |
 | `ONSHAPE_MCP_HOST` | no | HTTP bind host (default `127.0.0.1`). |
 | `ONSHAPE_MCP_PORT` | no | HTTP bind port (default `8471`). |
@@ -134,7 +167,7 @@ Caveats:
 - **Shallow DOM surface.** Tools read whatever the app exposes in the DOM (the feature tree, the Parts list, document structure). 3D geometry detection (bounding box, body details) is best-effort and may be incomplete; `get_bounding_box` / `get_body_details` are DOM-only and labeled as such.
 - **`eval_featurescript` and `create_sheet_metal_reform`** are `not_supported` by design (no FeatureScript engine in the browser; reform flow is not drivable reliably via CDP).
 - **Account-level operations are out of scope.** New document/part studio creation is supported; deletions/replacement/removal stay in Onshape and are done manually.
-- **No test suite.** This release ships with `tsc --noEmit` clean but no automated tests of the tools themselves. Verify against your own sandbox document.
+- **Limited tests.** `bun test` covers helpers, not the tools against live Onshape. Verify against your own sandbox document.
 
 ## Terms of use
 

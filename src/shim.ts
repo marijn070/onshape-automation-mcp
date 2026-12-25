@@ -1,9 +1,10 @@
 import { OnshapeError } from './errors';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
+import { browserArgs, browserEnv, DOCUMENTS_URL, findSystemBrowser, prepareProfile, profileDir } from './browser';
 
 const DEFAULT_PORT = 9222;
 const AUTO_LAUNCH_MIN_PORT = 9333;
@@ -30,11 +31,9 @@ function configuredPort(): number | null {
   return n;
 }
 
-function profileDir(): string {
-  return join(homedir(), '.onshape-automation-chrome');
-}
-
 function findChromiumBinary(): string | undefined {
+  const system = findSystemBrowser();
+  if (system) return system;
   const home = homedir();
   const bases = [join(home, '.cache', 'ms-playwright'), join(home, '.hermes', 'tools')];
   const hits: { bin: string; base: number; ver: number }[] = [];
@@ -117,21 +116,17 @@ async function autoLaunch(): Promise<number> {
   const bin = findChromiumBinary();
   if (!bin) {
     throw new OnshapeError('network',
-      'No Chromium binary found in ~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome or ~/.hermes/tools/chromium-*/chrome-linux64/chrome',
+      'No Chromium or Chrome found on PATH, in ~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome or ~/.hermes/tools/chromium-*/chrome-linux64/chrome',
       undefined,
-      'Install Playwright Chromium, or set ONSHAPE_AUTOMATION_CDP_PORT to use an existing browser.');
+      'Install Chromium, or set ONSHAPE_AUTOMATION_CHROME to its path.');
   }
   const port = await findFreePort();
   const dir = profileDir();
-  try { mkdirSync(dir, { recursive: true }); } catch (e) {
-    throw new OnshapeError('network', `Cannot create Chromium profile dir ${dir}`, e);
+  try { prepareProfile(dir); } catch (e) {
+    throw new OnshapeError('network', `Cannot prepare Chromium profile dir ${dir}`, e);
   }
   try {
-    const proc = spawn(bin, [
-      '--no-sandbox', '--disable-gpu', '--use-angle=swiftshader', '--enable-unsafe-swiftshader',
-      '--headless=new', `--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1',
-      `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check', '--window-size=1366,900',
-    ], { detached: true, stdio: 'ignore' });
+    const proc = spawn(bin, browserArgs(port, dir, 'background'), { detached: true, stdio: 'ignore', env: browserEnv() });
     proc.unref();
     chromiumSpawned = true;
   } catch (e) {
@@ -146,7 +141,7 @@ async function autoLaunch(): Promise<number> {
         const hasCad = raw.some((t) => t.type === 'page' && (t.url ?? '').includes('cad.onshape.com'));
         if (!hasCad) {
           try {
-            await fetch(`http://127.0.0.1:${port}/json/new?https://cad.onshape.com/signin`, { method: 'PUT' });
+            await fetch(`http://127.0.0.1:${port}/json/new?${DOCUMENTS_URL}`, { method: 'PUT' });
             await sleep(8_000);
           } catch (e) {
             throw new OnshapeError('network', `Could not open the signin tab on 127.0.0.1:${port}`, e);

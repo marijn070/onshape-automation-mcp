@@ -153,7 +153,7 @@ export function matchProperties(properties: Property[], wanted: Record<string, u
   });
 }
 
-async function openDrawing(shim: Shim, tab: Tab, takeOver: boolean): Promise<Ui> {
+async function openDrawing(shim: Shim, tab: Tab, takeOver: boolean): Promise<Ui & Point2> {
   await openTab(shim, tab);
   const state = await waitFor<string>(shim, `${LOCKED} ? 'locked' : ${OPEN_EDITOR} && !${LOADING} ? 'ready' : null`, 'the drawing to load', 60_000);
   if (state === 'locked') {
@@ -163,8 +163,12 @@ async function openDrawing(shim: Shim, tab: Tab, takeOver: boolean): Promise<Ui>
   await waitFor(shim, `!!${OPEN_EDITOR} && !${LOADING}`, 'the drawing to load', 60_000);
   const frame = await openEditor(shim);
   if (!frame) throw new OnshapeError('api', `The editor of "${tab.name}" is not showing`);
-  // A drawing that was just loaded has no sheet list until its panel is opened once.
   await waitFor(frame, `!!${ACTIVE_SHEET} && !!${LIST_TOGGLE}`, 'the drawing to load', 60_000);
+  return frame;
+}
+
+/** A drawing that was just loaded has no sheet list until its panel is opened once. */
+async function openList(frame: Ui): Promise<void> {
   if (!(await frame.evaluate<boolean>(`${LIST_SHOWN} || !!${BY_SHEET}`))) {
     await sleep(500);
     await clickElement(frame, LIST_TOGGLE, 'the button that opens the sheet list');
@@ -176,7 +180,6 @@ async function openDrawing(shim: Shim, tab: Tab, takeOver: boolean): Promise<Ui>
     await waitFor(frame, LIST_SHOWN, 'the list sorted by sheet');
     await sleep(300);
   }
-  return frame;
 }
 
 /** The update button is only enabled when the models changed after the drawing. Hidden toolbars hold copies of it. */
@@ -184,6 +187,7 @@ const outdatedNote = async (frame: Ui) => ((await frame.evaluate<boolean>(`[...d
   ? '\nThe models changed since this drawing was updated. To update it: do_steps, click "Update from this workspace".' : '');
 
 async function openSheet(frame: Ui, name: string): Promise<void> {
+  await openList(frame);
   const names = (await frame.evaluate<string[]>(`${SHEET_ROWS}.map(${SHEET_NAME})`)) ?? [];
   if (names.filter((n) => n === name).length !== 1) throw new OnshapeError('validation', `No single sheet named "${name}". Sheets: ${names.join(', ')}`);
   const row = `${SHEET_ROWS}.find((li) => ${SHEET_NAME}(li) === ${js(name)})`;
@@ -284,71 +288,67 @@ async function deselect(shim: Shim): Promise<void> {
 
 interface Rect { x: number; y: number; width: number; height: number }
 
-/** "Zoom to sheet" and "Zoom to window" leave 1% free on both sides. */
+type Unit = 'mm' | 'inch';
+interface Paper { width: number; height: number; unit: Unit }
+
+/** The camera of the drawing editor. It works in the units of the drawing, from the bottom left corner of the sheet. */
+const CAMERA = 'window.getXeActiveDocument?.()?.getXeGsDevice?.()?.getZoomPanViewport?.()';
+const PAPER = `(() => {
+  const limits = ${CAMERA} && window.getXeActiveDocument().getXeDatabase().getPLIMMAX();
+  const [width, height] = (limits ?? []).map((v) => Number(v.toFixed(6)));
+  return width > 0 && height > 0 ? { width, height, unit: ${CAMERA}.getXeGsDevice().getUnitsPerMM() < 0.5 ? 'inch' : 'mm' } : null;
+})()`;
+/** Part of the drawing area that is filled, so that the edges of what was asked for stay visible. */
 const ZOOM_FILL = 0.98;
 
-/** Where millimetres on the sheet end up on screen when `area` is centred in the canvas. */
-export function projection(canvas: Rect, area: Rect): { scale: number; toScreen: (p: Point2) => Point2; toSheet: (p: Point2) => Point2 } {
-  const scale = ZOOM_FILL * Math.min(canvas.width / area.width, canvas.height / area.height);
-  const left = canvas.x + canvas.width / 2 - scale * (area.x + area.width / 2);
-  const bottom = canvas.y + canvas.height / 2 + scale * (area.y + area.height / 2);
-  return { scale, toScreen: (p) => ({ x: left + scale * p.x, y: bottom - scale * p.y }), toSheet: (p) => ({ x: (p.x - left) / scale, y: (bottom - p.y) / scale }) };
-}
+/** Point the camera at an area and tell the server, as scrolling does. Returns where points then are on screen. */
+const lookAt = (area: Rect) => `(() => {
+  const v = ${CAMERA};
+  const [wide, high] = [v.getVisiblePxWidth(), v.getVisiblePxHeight()];
+  const height = Math.max(${area.height}, ${area.width} * high / wide) / ${ZOOM_FILL};
+  const [x, y] = [${area.x + area.width / 2}, ${area.y + area.height / 2}];
+  v.preventServerNotify(true);
+  v.setTarget([x, y, 0]);
+  v.setPosition([x, y, v.getPosition()[2]]);
+  v.setFieldHeight(height);
+  v.setFieldWidth(height * wide / high);
+  v.preventServerNotify(false);
+  const doc = window.getXeActiveDocument();
+  const input = doc.getXeInputPointManager();
+  input.sendViewStateToServer(doc);
+  // The same calls as after scrolling. Without them the picture, or the map of what is under the pointer, stays the old one.
+  const device = v.getXeGsDevice();
+  device.invalidateViewports();
+  device.invalidateScene();
+  device.invalidateSelectionScene();
+  input.InvalidateApertureSelection();
+  const canvas = [...document.querySelectorAll('canvas')].map((c) => c.getBoundingClientRect()).sort((a, b) => b.width * b.height - a.width * a.height)[0];
+  const [origin, one] = [v.PointToSCS([0, 0, 0]), v.PointToSCS([1, 1, 0])];
+  return { x: canvas.x + origin[0], y: canvas.y + origin[1], scale: one[0] - origin[0] };
+})()`;
 
-async function zoomDrawing(shim: Shim, frame: Ui, sheet: Sheet, area: Rect | undefined): Promise<string> {
+async function zoomDrawing(shim: Shim, frame: Ui & Point2, paper: Paper, area: Rect): Promise<string> {
+  // The list lies on top of the drawing.
   if (await frame.evaluate<boolean>(LIST_SHOWN)) {
     await clickElement(frame, LIST_TOGGLE, 'the button that closes the sheet list');
     await waitFor(frame, `!${LIST_SHOWN}`, 'the sheet list to close');
-    await sleep(500);
   }
-  const canvas = await waitFor<Rect>(frame, `(() => { const r = [...document.querySelectorAll('canvas')].map((c) => c.getBoundingClientRect()).sort((a, b) => b.width * b.height - a.width * a.height)[0]; return r?.width ? { x: r.x, y: r.y, width: r.width, height: r.height } : null; })()`, 'the drawing area');
-  const items = `[...document.querySelectorAll('.xenon-context-menu li')].filter((e) => e.getBoundingClientRect().width > 0)`;
-  const item = (label: string) => `${items}.find((e) => e.textContent.trim() === ${js(label)})`;
-  const openMenu = async () => {
-    await deselect(shim);
-    // This corner is outside the paper whenever the whole sheet is in view.
-    await frame.clickAt(canvas.x + 5, canvas.y + canvas.height - 3, 'right');
-    await waitFor(frame, `${items}.length > 0`, 'the menu of the drawing');
-    await sleep(300);
-  };
-  const choose = async (label: string) => { await clickElement(frame, item(label), `"${label}" in the menu`); await sleep(900); };
-  await openMenu();
-  if (!(await frame.evaluate<boolean>(`!!${item('Zoom to sheet')}`))) {
-    await choose('Zoom to fit'); // On top of a view the menu is a different one.
-    await openMenu();
-  }
-  await choose('Zoom to sheet');
-  let view = projection(canvas, { x: 0, y: 0, width: sheet.width, height: sheet.height });
-  if (area) {
-    await openMenu();
-    await choose('Zoom to window');
-    const round = (p: Point2) => ({ x: Math.round(p.x), y: Math.round(p.y) });
-    const from = round(view.toScreen({ x: area.x, y: area.y + area.height }));
-    const to = round(view.toScreen({ x: area.x + area.width, y: area.y }));
-    for (const corner of [from, to]) {
-      await frame.hoverAt(corner.x, corner.y);
-      await sleep(200);
-      await frame.clickAt(corner.x, corner.y);
-      await sleep(300);
-    }
-    await sleep(800);
-    const [a, b] = [view.toSheet(from), view.toSheet(to)];
-    view = projection(canvas, { x: a.x, y: b.y, width: b.x - a.x, height: a.y - b.y });
-  }
-  await shim.hoverAt(700, 20); // The empty page header.
-  await deselect(shim); // The click on the second corner also selects what is there.
-  const offset = await waitFor<Point2>(shim, `(() => { const r = ${OPEN_EDITOR}?.getBoundingClientRect(); return r ? { x: r.x, y: r.y } : null; })()`, 'the drawing editor');
-  const origin = view.toScreen({ x: 0, y: 0 });
+  await shim.hoverAt(700, 20); // The empty page header, so that nothing is highlighted in screenshots.
+  const at = await frame.evaluate<Point2 & { scale: number }>(lookAt(area));
+  if (!at) throw new OnshapeError('api', 'The drawing editor did not zoom');
+  await sleep(500); // Text and line thickness are drawn again for the new size.
   const n = (value: number) => Number(value.toFixed(3));
-  return `1 mm is ${n(view.scale)} px. A point at X, Y mm is on screen at x = ${n(origin.x + offset.x)} + ${n(view.scale)} * X, y = ${n(origin.y + offset.y)} - ${n(view.scale)} * Y.`;
+  return `1 ${paper.unit} is ${n(at.scale)} px. A point at X, Y ${paper.unit} is on screen at x = ${n(at.x + frame.x)} + ${n(at.scale)} * X, y = ${n(at.y + frame.y)} - ${n(at.scale)} * Y.`;
 }
 
-export function asArea(value: unknown, sheet: { width: number; height: number }): Rect | undefined {
-  if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.length !== 4) throw new OnshapeError('validation', 'area must be [x, y, width, height] in mm');
+export function asArea(value: unknown, paper: Paper): Rect {
+  const { width: wide, height: high, unit } = paper;
+  if (value === undefined) return { x: 0, y: 0, width: wide, height: high };
+  if (!Array.isArray(value) || value.length !== 4) throw new OnshapeError('validation', `area must be [x, y, width, height] in ${unit}`);
   const [x, y, width, height] = value.map((v, i) => asNumber(v, `area[${i}]`)) as [number, number, number, number];
-  if (width < 5 || height < 5) throw new OnshapeError('validation', 'area must be at least 5 by 5 mm');
-  if (x < 0 || y < 0 || x + width > sheet.width || y + height > sheet.height) throw new OnshapeError('validation', `area must lie on the sheet, which is ${sheet.width} by ${sheet.height} mm`);
+  const least = unit === 'inch' ? 0.2 : 5;
+  if (width < least || height < least) throw new OnshapeError('validation', `area must be at least ${least} by ${least} ${unit}`);
+  if (x < 0 || y < 0 || x + width > wide || y + height > high) throw new OnshapeError('validation', `area must lie on the sheet, which is ${wide} by ${high} ${unit}`);
   return { x, y, width, height };
 }
 
@@ -404,7 +404,7 @@ export function makeDrawingTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] {
       handler: async (args) => write(async () => {
         const { tab } = await findDrawing(shim, args.tab);
         const frame = await openDrawing(shim, tab, takeOver(args.takeOver));
-        if (args.sheet !== undefined) await openSheet(frame, asString(args.sheet, 'sheet'));
+        await (args.sheet === undefined ? openList(frame) : openSheet(frame, asString(args.sheet, 'sheet')));
         const names = await frame.evaluate<string[]>(`${SHEET_ROWS}.map(${SHEET_NAME})`);
         return `Showing ${await frame.evaluate<string>(ACTIVE_SHEET)} of "${tab.name}". Sheets: ${names?.join(', ')}${await outdatedNote(frame)}`;
       }),
@@ -419,13 +419,12 @@ export function makeDrawingTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] {
       handler: async (args) => write(async () => {
         const { tab } = await findDrawing(shim, args.tab);
         const frame = await openDrawing(shim, tab, takeOver(args.takeOver));
-        if (args.sheet !== undefined) await openSheet(frame, asString(args.sheet, 'sheet'));
-        const name = await frame.evaluate<string>(ACTIVE_SHEET);
-        const sheet = (await exportSheets(shim, tab)).find((s) => s.name === name);
-        if (!sheet) throw new OnshapeError('api', `Onshape did not report the size of ${name}`);
-        const area = asArea(args.area, sheet);
-        const position = await zoomDrawing(shim, frame, sheet, area);
-        return `Showing ${area ? `${area.width} x ${area.height} mm of ` : ''}${name}. ${position}`;
+        const wanted = args.sheet === undefined ? undefined : asString(args.sheet, 'sheet');
+        if (wanted !== undefined && wanted !== await frame.evaluate<string>(ACTIVE_SHEET)) await openSheet(frame, wanted);
+        const paper = await waitFor<Paper>(frame, PAPER, 'the size of the sheet');
+        const area = asArea(args.area, paper);
+        const position = await zoomDrawing(shim, frame, paper, area);
+        return `Showing ${args.area === undefined ? '' : `${area.width} x ${area.height} ${paper.unit} of `}${await frame.evaluate<string>(ACTIVE_SHEET)}. ${position}`;
       }),
     },
     {

@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { findParam, type Param } from '../src/page';
 import { isFreeTab, parseShortcut } from '../src/shim';
 import { describeBody, describeBox } from '../src/tools/analysis';
-import { asArea, describeSheet, emptyFields, hasConfiguration, isPartMarker, matchProperties, misplaced, projection, readableConfiguration, type Sheet } from '../src/tools/drawings';
+import { asArea, describeSheet, emptyFields, hasConfiguration, isPartMarker, matchProperties, misplaced, readableConfiguration, type Sheet } from '../src/tools/drawings';
 
 const note = (contents: string, x: number, y: number) => ({ type: 'Onshape::Note', note: { contents, isDangling: false, boundingBoxPoints: { min: { x, y }, max: { x: x + 10, y: y + 3 } } } });
 const dimension = (value: string, isDangling: boolean) => ({ type: 'Onshape::Dimension::PointToPoint', pointToPointDimension: { displayedValue: value, isDangling, boundingBoxPoints: { min: { x: 10, y: 20 }, max: { x: 30, y: 40 } } } });
@@ -94,19 +94,10 @@ test('the same model is told apart by its whole configuration values', () => {
   expect(hasConfiguration(marker, 'default configuration')).toBe(false);
   expect(hasConfiguration('versionStyle-89abcdef0123456789abcdef-false-default', 'default configuration')).toBe(true);
 });
-test('mm on the sheet and positions on screen convert both ways', () => {
-  const p = projection({ x: 0, y: 36, width: 1560, height: 807 }, { x: 0, y: 0, width: 420, height: 297 });
-  expect(p.scale).toBeCloseTo(2.6628, 3);
-  const middle = p.toScreen({ x: 210, y: 148.5 });
-  expect(middle.x).toBeCloseTo(780);
-  expect(middle.y).toBeCloseTo(439.5);
-  const back = p.toSheet(p.toScreen({ x: 12, y: 34 }));
-  expect(back.x).toBeCloseTo(12);
-  expect(back.y).toBeCloseTo(34);
-});
 test('an area must lie on the sheet', () => {
-  const a3 = { width: 420, height: 297 };
-  expect(asArea(undefined, a3)).toBeUndefined();
+  const a3 = { width: 420, height: 297, unit: 'mm' as const };
+  expect(asArea(undefined, a3)).toEqual({ x: 0, y: 0, width: 420, height: 297 });
+  expect(asArea([1, 1, 2, 2], { width: 17, height: 11, unit: 'inch' })).toEqual({ x: 1, y: 1, width: 2, height: 2 });
   expect(asArea([340, 5, 80, 30], a3)).toEqual({ x: 340, y: 5, width: 80, height: 30 });
   for (const bad of [[400, 0, 50, 50], [0, 0, 1, 1], [0, 0, 10], 'x', [-1, 0, 10, 10]]) expect(() => asArea(bad, a3)).toThrow();
 });

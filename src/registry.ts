@@ -11,6 +11,8 @@ import { makeNavigationTools } from './tools/navigation';
 import { makeSessionTools } from './tools/session';
 import { makeFeatureScriptTools } from './tools/featurescript';
 import { makeDrawingTools } from './tools/drawings';
+import { makeAnnotationTools } from './tools/annotations';
+import { makePropertyTools } from './tools/properties';
 import { makeInputTools } from './tools/input';
 import { schedule } from './rateLimiter';
 import * as shim from './shim';
@@ -23,8 +25,10 @@ export const SERVER_VERSION = '0.1.0';
 export const SERVER_INSTRUCTIONS = `Use this server for any work in the user's Onshape documents, instead of driving a browser yourself.
 Start with open_page and a document link; ask the user for the link if you do not have one.
 Prefer FeatureScript: read_feature_studio for the version lines, write_feature_studio, fix what it reports, then insert_custom_feature in a Part Studio. Give lists and geometry selections a default in the code.
-To change sizes, use edit_custom_feature. After changing code, open the Part Studio and call get_featurescript_notices: writing only checks the code itself.
-For drawings: get_drawing reads the sheets, set_drawing_properties fills in title blocks, set_drawing_configuration changes what a sheet shows, zoom_drawing gets close enough to click small things. Use use_mouse and use_keyboard only for what no tool covers, and check the result.
+To change sizes, use edit_custom_feature. For names, part numbers and materials, also per configuration: get_properties and set_properties, never by hand.
+After changing code, open the Part Studio and call get_featurescript_notices: writing only checks the code itself.
+For drawings: get_drawing reads the sheets, set_drawing_properties fills in title blocks, set_drawing_configuration changes what a sheet shows, zoom_drawing gets close enough to click small things.
+Never click dimensions or balloons into a drawing: get_drawing_view gives the positions in a view, add_dimensions places all dimensions of a sheet in one call, add_balloons numbers the parts from the parts list, and remove_broken_annotations clears what lost its reference. Use use_mouse and use_keyboard only for what no tool covers, and check the result.
 Take a screenshot only to check shape or placement. Only change documents the user asked you to change.
 If Onshape is signed out, ask the user to run "bun run login" in the server's folder. Never ask for their password.`;
 
@@ -79,6 +83,8 @@ export function buildTools(): ToolContext {
     ...makeSessionTools(shim, schedule),
     ...makeFeatureScriptTools(shim, schedule),
     ...makeDrawingTools(shim, schedule),
+    ...makeAnnotationTools(shim, schedule),
+    ...makePropertyTools(shim, schedule),
     ...makeInputTools(shim, schedule),
     ...makeStubTools(),
   ];

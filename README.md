@@ -122,24 +122,30 @@ These tools only use the visible interface, not Onshape's internal API. They can
 | `set_drawing_properties` | Set Title 1, Title 2, Drawn by and so on; title blocks that use them update on every sheet |
 | `open_drawing_sheet` | Show a sheet, and tell when the models changed since the last update |
 | `zoom_drawing` | Zoom to an area in mm and get the formula from mm to screen position |
+| `get_drawing_view` | Real size of the views on a sheet and where their lines are, in mm |
+| `add_dimensions` | Place all horizontal and vertical dimensions of a sheet in one call, attached to the model |
+| `add_balloons` | Number the parts in an assembly view from the parts list on the drawing |
+| `remove_broken_annotations` | Delete dimensions and balloons that lost what they were attached to |
+| `get_properties` | Name, part number, description and material of all parts or an assembly, in every configuration |
+| `set_properties` | Fill in those values per configuration in one call, and read them back |
 | `set_drawing_configuration` | Change the configuration of a part or assembly on a sheet and report dimensions that broke |
 | `use_mouse`, `use_keyboard` | Anything else, by button label or position |
 
-Reading and setting properties use the same internal addresses as the Onshape web app, from inside the signed-in page. Onshape [does not count](https://onshape-public.github.io/docs/auth/limits/) calls from its own signed-in web pages towards the yearly API limit.
+Reading, setting properties and placing dimensions and balloons use the same internal addresses as the Onshape web app, from inside the signed-in page. Onshape [does not count](https://onshape-public.github.io/docs/auth/limits/) calls from its own signed-in web pages towards the yearly API limit.
 
 Only one window can have a drawing open. The tools refuse to take over a drawing that is open elsewhere unless `takeOver` is set.
 
 ## Several AI sessions at once
 
-Each server process works in a tab of its own in the shared background browser, so two sessions do not change each other's document. A tab is reused after its server has stopped.
+Each server process works in a window of its own in the shared background browser, so two sessions do not change each other's document or slow each other down. A window is reused after its server has stopped.
 
 ## Choosing tools
 
-Every tool description takes up space in the AI client. This selection is about 11,000 characters instead of 130,000:
+Every tool description takes up space in the AI client. This selection is about 16,000 characters instead of 137,000:
 
 ```bash
 ONSHAPE_AUTOMATION_IMAGES=on-request
-ONSHAPE_AUTOMATION_TOOLS=open_page,list_documents,create_document,find_part_studios,create_feature_studio,read_feature_studio,write_feature_studio,get_featurescript_notices,insert_custom_feature,edit_custom_feature,get_features,get_parts,get_bounding_box,get_body_details,get_variables,set_variable,delete_feature,get_drawing,set_drawing_properties,open_drawing_sheet,zoom_drawing,set_drawing_configuration,use_mouse,use_keyboard,take_screenshot
+ONSHAPE_AUTOMATION_TOOLS=open_page,list_documents,create_document,find_part_studios,create_feature_studio,read_feature_studio,write_feature_studio,get_featurescript_notices,insert_custom_feature,edit_custom_feature,get_features,get_parts,get_bounding_box,get_body_details,get_variables,set_variable,delete_feature,get_drawing,set_drawing_properties,open_drawing_sheet,zoom_drawing,set_drawing_configuration,get_drawing_view,add_dimensions,add_balloons,remove_broken_annotations,get_properties,set_properties,use_mouse,use_keyboard,take_screenshot
 ```
 
 ## Recording an interaction trace
@@ -171,7 +177,7 @@ Caveats:
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `ONSHAPE_AUTOMATION_TAB` | no | Explicit tab id to drive. If unset, the server uses a tab of its own. |
+| `ONSHAPE_AUTOMATION_TAB` | no | Explicit tab id to drive. If unset, the server uses a window of its own. |
 | `ONSHAPE_AUTOMATION_TOOLS` | no | Comma-separated list of tools to expose (default: all). |
 | `ONSHAPE_AUTOMATION_IMAGES` | no | `on-request` returns images only from `take_screenshot`. |
 | `ONSHAPE_AUTOMATION_CHROME` | no | Browser to run (default: Chromium or Chrome from `PATH`). |

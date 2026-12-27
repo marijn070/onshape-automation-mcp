@@ -128,7 +128,7 @@ These tools only use the visible interface, not Onshape's internal API. They can
 | `remove_broken_annotations` | Delete dimensions and balloons that lost what they were attached to |
 | `get_properties` | Name, part number, description and material of all parts or an assembly, in every configuration |
 | `set_properties` | Fill in those values per configuration in one call, and read them back |
-| `set_drawing_configuration` | Change the configuration of a part or assembly on a sheet and report dimensions that broke |
+| `set_drawing_configuration` | Change the configuration of a part or assembly on a sheet and report dimensions that broke or changed value |
 | `do_steps` | Anything else: a list of clicks, keys and text in one call, by button label or position. Waits after every step until Onshape is done and stops at the first step that fails |
 
 Reading, setting properties and placing dimensions and balloons use the same internal addresses as the Onshape web app, from inside the signed-in page. Onshape [does not count](https://onshape-public.github.io/docs/auth/limits/) calls from its own signed-in web pages towards the yearly API limit.

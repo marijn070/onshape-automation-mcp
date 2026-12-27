@@ -2,9 +2,9 @@ import { OnshapeError } from '../errors';
 import { asNumber, asString } from '../validate';
 import type { ScheduleFn } from '../rateLimiter';
 import type { ToolSpec } from '../toolTypes';
-import { describeView, lineStrip, placeBalloons, placeDimension, readView, type BomItem, type Corner, type DimensionRequest, type Direction, type Extent, type PlacedDimension, type Point2, type Side, type ViewLine, type ViewShape } from '../drawing-layout';
+import { describeView, lineStrip, placeBalloons, placeDimension, readView, within, type BomItem, type Corner, type DimensionRequest, type Direction, type Extent, type PlacedDimension, type Point2, type Side, type ViewLine, type ViewShape } from '../drawing-layout';
 import { pageApi, sleep, type Shim, type Tab } from '../page';
-import { bodyOf, exportSheets, findDrawing, frameOf, misplaced, plainText, TAB, viewMargin, type Annotation, type Reference, type Sheet, type View } from './drawings';
+import { bodyOf, brokenBecause, exportSheets, findDrawing, frameOf, misplaced, plainText, TAB, viewMargin, type Annotation, type Reference, type Sheet, type View } from './drawings';
 
 const FORMAT = '2021-01-01';
 const DIRECTIONS: Direction[] = ['horizontal', 'vertical'];
@@ -16,8 +16,8 @@ export interface BomTable {
   formatting: { fixedCorners: string; tableColumnWidth: Array<{ columnWidth: number }>; tableRowHeight: Array<{ rowHeight: number }> };
 }
 interface Bom { headers: Array<{ id: string; propertyName: string }>; rows: Array<{ relatedOccurrences?: string[]; headerIdToValue: Record<string, unknown> }> }
-interface Dimension { displayedValue?: string; rotation?: number; boundingBoxPoints?: Extent; textPosition?: { coordinate: number[] }; point1?: { coordinate: number[] }; point2?: { coordinate: number[] } }
-interface Callout { contents?: string; leaderPosition?: { viewId?: string } }
+interface Dimension { displayedValue?: string; measurement?: number; isDangling?: boolean; rotation?: number; boundingBoxPoints?: Extent; textPosition?: { coordinate: number[] }; point1?: { coordinate: number[] }; point2?: { coordinate: number[] } }
+interface Callout { logicalId?: string; contents?: string; leaderPosition?: { viewId?: string; deterministicId?: string } }
 
 /** Send changes to a drawing and wait until Onshape made them. Returns the ids of what was created. */
 async function modifyDrawing(shim: Shim, tab: Tab, request: Record<string, unknown>): Promise<string[]> {
@@ -85,6 +85,20 @@ function dimensionBox({ boundingBoxPoints: box, textPosition, rotation, point1, 
   return [level ? lineStrip('horizontal', box.min.x, box.max.x, y) : lineStrip('vertical', box.min.y, box.max.y, x)];
 }
 
+/** Whether a sheet already has this dimension: same view and direction, between the same two places. */
+export function alreadyThere(sheet: Sheet, viewId: string, direction: Direction, wanted: Pick<PlacedDimension, 'length' | 'start' | 'end'>): boolean {
+  return sheet.annotations.some((a) => {
+    if (!a.type.startsWith('Onshape::Dimension')) return false;
+    const { measurement, isDangling, rotation, boundingBoxPoints: box } = bodyOf(a) as Dimension;
+    if (measurement === undefined || isDangling || rotation === undefined || !box || Math.abs(measurement - wanted.length) > 0.05 || !JSON.stringify(a).includes(`"viewId":"${viewId}"`)) return false;
+    const level = Math.abs(Math.sin((rotation * Math.PI) / 180));
+    if (direction === 'horizontal' ? level > 0.01 : level < 0.99) return false;
+    // The box also holds the text, which can lie beyond the ends of a narrow dimension.
+    const axis = direction === 'horizontal' ? 'x' : 'y';
+    return box.min[axis] < wanted.start + 0.5 && box.max[axis] > wanted.end - 0.5;
+  });
+}
+
 /** Everything on a sheet that a new dimension or balloon should not cover. */
 export function takenAreas(sheet: Sheet, except?: View): Extent[] {
   const views = sheet.views.flatMap((view) => {
@@ -148,9 +162,13 @@ export function bomItems(bom: Bom, table: BomTable): BomItem[] {
     return shown !== undefined && !shown.isContentOverridden && shown.content.trim() !== value(r, property).trim();
   }));
   if (listed.length !== tableRow.size || stale.length > 0) throw new OnshapeError('validation', 'The parts list on the drawing differs from the one of the assembly. Update the drawing first, then add the balloons. Nothing was changed.');
-  const all = listed.map((r) => ({ item: value(r, 'item'), name: value(r, 'name') || value(r, 'partNumber'), occurrences: r.relatedOccurrences ?? [] }));
-  // A subassembly whose parts are listed too needs no balloon of its own.
-  return all.filter((i) => !all.some((o) => o.item.startsWith(`${i.item}.`)));
+  return listed.map((r) => {
+    const item = value(r, 'item');
+    return {
+      item, name: value(r, 'name') || value(r, 'partNumber'), occurrences: r.relatedOccurrences ?? [],
+      listed: listed.filter((o) => value(o, 'item').startsWith(`${item}.`)).flatMap((o) => o.relatedOccurrences ?? []),
+    };
+  });
 }
 
 async function readBom(shim: Shim, tab: Tab, sheets: Sheet[], sheet: Sheet, view: View): Promise<BomItem[]> {
@@ -163,6 +181,14 @@ async function readBom(shim: Shim, tab: Tab, sheets: Sheet[], sheet: Sheet, view
   const multiLevel = table.bomType === 'StructuredMultiLevel';
   const query = `indented=${table.bomType !== 'Flattened'}&multiLevel=${multiLevel}&generateIfAbsent=true&configuration=${encodeURIComponent(configuration || 'default')}`;
   return bomItems(await pageApi<Bom>(shim, `/api/v10/assemblies/d/${documentId}/${where}/e/${elementId}/bom?${query}`), table);
+}
+
+/** Whether a balloon points at a part that now has another number, as after a change of configuration. */
+export function isMisnumbered({ contents, leaderPosition }: Callout, items: BomItem[]): boolean {
+  const number = plainText(contents ?? '');
+  const part = leaderPosition?.deterministicId;
+  if (!part || !/^\d+(\.\d+)*$/.test(number)) return false;
+  return items.some((i) => within(part, i.occurrences)) && !within(part, items.find((i) => i.item === number)?.occurrences ?? []);
 }
 
 function balloonAnnotation(contents: string, position: Point2, viewId: string, line: ViewLine, coordinate: number[]): Annotation {
@@ -197,7 +223,7 @@ export function makeAnnotationTools(shim: Shim, schedule: ScheduleFn): ToolSpec[
     },
     {
       name: 'add_dimensions',
-      description: 'Place horizontal and vertical dimensions on a sheet, all in one call. They are attached to the model and put beside the view where there is room. Works without opening the drawing.',
+      description: 'Place horizontal and vertical dimensions on a sheet, all in one call. They are attached to the model and put beside the view where there is room. Ones that are already there are skipped. Works without opening the drawing.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -233,12 +259,16 @@ export function makeAnnotationTools(shim: Shim, schedule: ScheduleFn): ToolSpec[
           return Math.abs(along(d.to ?? (d.direction === 'horizontal' ? shape.width : shape.height)) - along(d.from ?? 0));
         };
         // Short ones first, so that they end up closest to the view and lines do not cross.
-        const placed = [...wanted].sort((a, b) => size(a) - size(b)).map((d) => {
+        const present: string[] = [];
+        const placed = [...wanted].sort((a, b) => size(a) - size(b)).flatMap((d) => {
           const { view, shape } = views.get(d.view)!;
           const result = placeDimension(d.view, shape, d, taken, frame);
+          if (alreadyThere(sheet, view.viewId!, d.direction, result)) { present.push(`${d.view} ${d.direction} ${result.length}`); return []; }
           taken.push(result.strip);
-          return { ...result, label: `${d.view} ${d.direction} ${result.length} (${result.side})`, annotation: dimensionAnnotation(result, d.direction, view.viewId!) };
+          return [{ ...result, label: `${d.view} ${d.direction} ${result.length} (${result.side})`, annotation: dimensionAnnotation(result, d.direction, view.viewId!) }];
         });
+        const skipped = present.length > 0 ? `\nAlready there, so not placed again: ${present.join(', ')}.` : '';
+        if (placed.length === 0) return `No dimensions to add on ${name}.${skipped}`;
         const ids = await modifyDrawing(shim, tab, { messageName: 'onshapeCreateAnnotations', annotations: placed.map((p) => p.annotation) });
         const after = (await exportSheets(shim, tab)).find((s) => s.name === name);
         const made = new Map((after?.annotations ?? []).map(bodyOf).map((b) => [b.logicalId, b]));
@@ -247,12 +277,12 @@ export function makeAnnotationTools(shim: Shim, schedule: ScheduleFn): ToolSpec[
           const value = (shown as { measurement?: number } | undefined)?.measurement;
           return value === undefined || shown?.isDangling || Math.abs(value - p.length) > 0.05 ? [`${p.label} shows ${shown?.displayedValue ?? 'nothing'}`] : [];
         });
-        return `Placed ${ids.length} dimensions on ${name}: ${placed.map((p) => p.label).join(', ')}.${wrong.length > 0 ? `\nWRONG ${wrong.join(', ')}` : ''}${crowded(placed.filter((p) => !p.free).map((p) => p.label))}${problems(after)}`;
+        return `Placed ${ids.length} dimensions on ${name}: ${placed.map((p) => p.label).join(', ')}.${skipped}${wrong.length > 0 ? `\nWRONG ${wrong.join(', ')}` : ''}${crowded(placed.filter((p) => !p.free).map((p) => p.label))}${problems(after)}`;
       }),
     },
     {
       name: 'add_balloons',
-      description: 'Give the parts in an assembly view a balloon with their number from the parts list on the drawing. Parts that already have one in that view are skipped. Works without opening the drawing.',
+      description: 'Give the parts in an assembly view a balloon with their number from the parts list on the drawing. Parts that already have one in that view are skipped, and balloons whose part has another number now are replaced. Works without opening the drawing.',
       inputSchema: {
         type: 'object',
         properties: { tab: TAB, sheet: SHEET, view: { type: 'string', description: 'For example "Isometric"' }, items: { type: 'array', items: { type: 'string' }, description: 'Only these numbers, e.g. ["1.1", "3"]. Default: all parts.' } },
@@ -269,23 +299,29 @@ export function makeAnnotationTools(shim: Shim, schedule: ScheduleFn): ToolSpec[
         const all = await readBom(shim, tab, sheets, sheet, view);
         const unknown = only?.filter((i) => !all.some((a) => a.item === i)) ?? [];
         if (unknown.length > 0) throw new OnshapeError('validation', `Not in the parts list: ${unknown.join(', ')}. It has: ${all.map((a) => `${a.item} ${a.name}`).join(', ')}. Nothing was changed.`);
-        const present = new Set(sheet.annotations.filter((a) => a.type === 'Onshape::Callout').map((a) => a.callout as Callout).filter((c) => c.leaderPosition?.viewId === view.viewId).map((c) => plainText(c.contents ?? '')));
-        const { placed, missing } = placeBalloons(shape, all.filter((i) => (only === undefined || only.includes(i.item)) && !present.has(i.item)), takenAreas(sheet, view), frameOf(sheet));
+        const number = (c: Callout) => plainText(c.contents ?? '');
+        const balloons = sheet.annotations.filter((a) => a.type === 'Onshape::Callout').map((a) => a.callout as Callout).filter((c) => c.leaderPosition?.viewId === view.viewId);
+        const wrong = balloons.filter((c) => c.logicalId && (only === undefined || only.includes(number(c))) && isMisnumbered(c, all));
+        const present = new Set(balloons.filter((c) => !wrong.includes(c)).map(number));
+        const rest = { ...sheet, annotations: sheet.annotations.filter((a) => !wrong.includes(a.callout as Callout)) };
+        const { placed, missing } = placeBalloons(shape, all.filter((i) => (only === undefined || only.includes(i.item)) && !present.has(i.item)), takenAreas(rest, view), frameOf(sheet));
         const hidden = missing.length > 0 ? `\nNot visible in this view: ${missing.join(', ')}.` : '';
-        if (placed.length === 0) return `No balloons to add in ${viewName}.${present.size > 0 ? ` Already there: ${[...present].join(', ')}.` : ''}${hidden}`;
-        await modifyDrawing(shim, tab, { messageName: 'onshapeCreateAnnotations', annotations: placed.map((p) => balloonAnnotation(p.item, p.position, view.viewId!, p.line, p.coordinate)) });
+        if (placed.length === 0 && wrong.length === 0) return `No balloons to add in ${viewName}.${present.size > 0 ? ` Already there: ${[...present].join(', ')}.` : ''}${hidden}`;
+        if (placed.length > 0) await modifyDrawing(shim, tab, { messageName: 'onshapeCreateAnnotations', annotations: placed.map((p) => balloonAnnotation(p.item, p.position, view.viewId!, p.line, p.coordinate)) });
+        if (wrong.length > 0) await modifyDrawing(shim, tab, { messageName: 'onshapeDeleteEntities', entities: wrong.map((c) => c.logicalId) });
+        const removed = wrong.length > 0 ? `\nRemoved because they pointed at a part that has another number now: ${wrong.map(number).join(', ')}.` : '';
         const after = (await exportSheets(shim, tab)).find((s) => s.name === name);
-        return `Placed ${placed.length} balloons in ${viewName}: ${placed.map((p) => `${p.item} ${p.name}`).join(', ')}.${hidden}${crowded(placed.filter((p) => !p.free).map((p) => p.item))}${problems(after)}`;
+        return `Placed ${placed.length} balloons in ${viewName}: ${placed.map((p) => `${p.item} ${p.name}`).join(', ') || 'none'}.${removed}${hidden}${crowded(placed.filter((p) => !p.free).map((p) => p.item))}${problems(after)}`;
       }),
     },
     {
       name: 'remove_broken_annotations',
-      description: 'Delete the dimensions, balloons and symbols on a sheet that lost what they were attached to: the ones get_drawing lists as BROKEN. Works without opening the drawing.',
+      description: 'Delete the dimensions, balloons and symbols on a sheet that lost what they were attached to or measure nothing: the ones get_drawing lists as BROKEN. Works without opening the drawing.',
       inputSchema: { type: 'object', properties: { tab: TAB, sheet: SHEET }, required: ['sheet'] },
       handler: async (args) => write(async () => {
         const { tab } = await findDrawing(shim, args.tab);
         const name = asString(args.sheet, 'sheet');
-        const broken = findSheet(await exportSheets(shim, tab), name).annotations.map((a) => ({ type: a.type, body: bodyOf(a) })).filter(({ body }) => body.isDangling === true && body.logicalId);
+        const broken = findSheet(await exportSheets(shim, tab), name).annotations.map((a) => ({ type: a.type, body: bodyOf(a), reason: brokenBecause(a) })).filter(({ body, reason }) => reason && body.logicalId);
         if (broken.length === 0) return `Nothing on ${name} is broken.`;
         await modifyDrawing(shim, tab, { messageName: 'onshapeDeleteEntities', entities: broken.map(({ body }) => body.logicalId) });
         return `Removed from ${name}: ${broken.map(({ type, body }) => `${type.split('::')[1]?.toLowerCase()} "${plainText(body.displayedValue ?? body.contents ?? '')}"`).join(', ')}.`;

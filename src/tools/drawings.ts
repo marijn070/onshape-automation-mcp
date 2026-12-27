@@ -28,13 +28,34 @@ const PICK_ROWS = `[...(${DIALOG}?.querySelectorAll('.child-item-container') ?? 
 
 export interface Reference { elementId: string; idTag?: string; configuration?: string; versionId?: string; documentId?: string }
 export interface Annotation { type: string; [payload: string]: unknown }
-interface AnnotationBody { logicalId?: string; isDangling?: boolean; displayedValue?: string; contents?: string; boundingBoxPoints?: Extent; startPoint?: { coordinate: number[] }; endPoint?: { coordinate: number[] } }
+interface AnnotationBody { logicalId?: string; isDangling?: boolean; displayedValue?: string; measurement?: number; contents?: string; boundingBoxPoints?: Extent; startPoint?: { coordinate: number[] }; endPoint?: { coordinate: number[] } }
 export interface View { name: string; viewId?: string; viewToPaperMatrix?: { items: number[] }; boundingBoxPoints?: Extent; reference?: Reference; errorState?: { value: number; description: string } }
 export interface Sheet { name: string; width: number; height: number; scale?: { numerator: number; denumerator: number }; titleBlock?: { boundingBoxPoints?: Extent }; views: View[]; annotations: Annotation[] }
 interface Property { name: string; value: unknown; propertyId: string; editable: boolean; valueType: string }
 
 export const plainText = (raw: string) => raw.replace(/\\P/g, ' ').replace(/\\[A-Za-z][^;\\{}]*;/g, '').replace(/[{}]/g, '').trim();
 export const bodyOf = (a: Annotation) => (Object.entries(a).find(([key]) => key !== 'type')?.[1] ?? {}) as AnnotationBody;
+
+/** Why a dimension or symbol no longer means anything, if so. */
+export function brokenBecause(a: Annotation): string | undefined {
+  const body = bodyOf(a);
+  if (body.isDangling === true) return 'lost what it was attached to';
+  // After a change of configuration both ends can land on the same place, which Onshape does not report.
+  return /^Onshape::Dimension::(?:Point|Line)To/.test(a.type) && body.measurement !== undefined && Math.abs(body.measurement) < 0.005 ? 'both ends are in the same place' : undefined;
+}
+
+const centerOf = (box: Extent | undefined) => (box ? ` near ${Math.round((box.min.x + box.max.x) / 2)}, ${Math.round((box.min.y + box.max.y) / 2)} mm` : '');
+
+/** Dimensions that are still attached but show another value than before. */
+export function changedDimensions(before: Sheet, after: Sheet): string[] {
+  const old = new Map(before.annotations.filter((a) => a.type.startsWith('Onshape::Dimension')).map(bodyOf).map((b) => [b.logicalId, b]));
+  return after.annotations.flatMap((a) => {
+    const now = bodyOf(a);
+    const was = now.logicalId === undefined ? undefined : old.get(now.logicalId);
+    if (!was || brokenBecause(a) || was.measurement === undefined || now.measurement === undefined || Math.abs(was.measurement - now.measurement) < 0.005) return [];
+    return [`${plainText(was.displayedValue ?? '')} -> ${plainText(now.displayedValue ?? '')}${centerOf(now.boundingBoxPoints)}`];
+  });
+}
 
 /** "Hoogte=35+mm;Type=A" as shown to people: "Hoogte=35 mm, Type=A". */
 export function readableConfiguration(raw: string | undefined): string {
@@ -107,10 +128,9 @@ export function describeSheet(sheet: Sheet, tabs: Pick<Tab, 'id' | 'name'>[]): s
   lines.push(`  ${marks.length} dimensions and symbols`);
   for (const a of sheet.annotations) {
     const body = bodyOf(a);
-    if (body.isDangling !== true) continue;
-    const box = body.boundingBoxPoints;
-    const place = box ? ` near ${Math.round((box.min.x + box.max.x) / 2)}, ${Math.round((box.min.y + box.max.y) / 2)} mm` : '';
-    lines.push(`  BROKEN ${a.type.split('::')[1]?.toLowerCase()} "${plainText(body.displayedValue ?? body.contents ?? '')}"${place} (lost what it was attached to)`);
+    const reason = brokenBecause(a);
+    if (!reason) continue;
+    lines.push(`  BROKEN ${a.type.split('::')[1]?.toLowerCase()} "${plainText(body.displayedValue ?? body.contents ?? '')}"${centerOf(body.boundingBoxPoints)} (${reason})`);
   }
   for (const problem of misplaced(sheet)) lines.push(`  MISPLACED ${problem}`);
   const empty = emptyFields(sheet);
@@ -429,7 +449,7 @@ export function makeDrawingTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] {
     },
     {
       name: 'set_drawing_configuration',
-      description: 'Change the configuration of a model shown on a sheet, for all its views there, then check that sheet for dimensions that broke.',
+      description: 'Change the configuration of a model shown on a sheet, for all its views there, then check that sheet for dimensions that broke or now show another value.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -448,11 +468,14 @@ export function makeDrawingTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] {
         const reference = args.reference === undefined ? undefined : asString(args.reference, 'reference');
         const current = args.current === undefined ? undefined : asString(args.current, 'current');
         const { tab, all } = await findDrawing(shim, args.tab);
-        const frame = await openDrawing(shim, tab, takeOver(args.takeOver));
+        const [frame, before] = await Promise.all([openDrawing(shim, tab, takeOver(args.takeOver)), exportSheets(shim, tab)]);
         await openSheet(frame, sheet);
         const result = await changeConfiguration(shim, frame, sheet, reference, current, wanted);
         const after = (await exportSheets(shim, tab)).find((s) => s.name === sheet);
-        return `${result}${after ? `\n${describeSheet(after, all)}` : ''}${await outdatedNote(frame)}`;
+        const old = before.find((s) => s.name === sheet);
+        const changed = old && after ? changedDimensions(old, after) : [];
+        const values = changed.length > 0 ? `\n  CHANGED dimensions, check that they still measure what was meant: ${changed.join('; ')}` : '';
+        return `${result}${after ? `\n${describeSheet(after, all)}` : ''}${values}${await outdatedNote(frame)}`;
       }),
     },
   ];

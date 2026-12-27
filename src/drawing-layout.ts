@@ -103,7 +103,7 @@ export function cornerAt(name: string, view: ViewShape, direction: Direction, at
   return view.corners.filter((c) => miss(c) <= nearest + 0.05).sort((p, q) => outwards * (p[across] - q[across]))[0]!;
 }
 
-export interface PlacedDimension { from: Corner; to: Corner; side: Side; text: Point2; strip: Extent; length: number; free: boolean }
+export interface PlacedDimension { from: Corner; to: Corner; side: Side; text: Point2; strip: Extent; length: number; start: number; end: number; free: boolean }
 
 const textWidth = (length: number) => String(round(length)).length * TEXT_HEIGHT * 0.75;
 
@@ -143,7 +143,7 @@ export function placeDimension(name: string, view: ViewShape, wanted: DimensionR
       const text = horizontal ? { x: middle, y: at } : { x: at, y: middle };
       const strip = stripOf(wanted.direction, start, end, text, length);
       const free = inside(strip, frame) && !taken.some((t) => overlaps(t, strip));
-      const placed = { from, to, side, text, strip, length, free };
+      const placed = { from, to, side, text, strip, length, start, end, free };
       if (free) return placed;
       first ??= placed;
     }
@@ -151,8 +151,12 @@ export function placeDimension(name: string, view: ViewShape, wanted: DimensionR
   return first!;
 }
 
-export interface BomItem { item: string; name: string; occurrences: string[] }
+/** `listed` are the parts of a subassembly that have a number of their own. */
+export interface BomItem { item: string; name: string; occurrences: string[]; listed?: string[] }
 export interface PlacedBalloon { item: string; name: string; line: ViewLine; coordinate: number[]; position: Point2; free: boolean }
+
+/** Whether a line belongs to one of these parts, or to something inside it. */
+export const within = (id: string, occurrences: string[]) => occurrences.some((o) => id === o || id.startsWith(`${o}.`));
 
 const middleOf = (l: ViewLine) => l.data.start!.map((v, i) => (v + l.data.end![i]!) / 2);
 
@@ -180,11 +184,14 @@ export function placeBalloons(view: ViewShape, items: BomItem[], taken: Extent[]
   const straight = view.lines.filter((l) => l.type === 'line' && l.data.start && l.data.end)
     .map((line) => ({ line, at: view.toSheet(view.project(middleOf(line))), a: view.toSheet(view.project(line.data.start!)), b: view.toSheet(view.project(line.data.end!)) }))
     .map((l) => ({ ...l, length: Math.hypot(l.a.x - l.b.x, l.a.y - l.b.y) }));
-  const belongs = (id: string, item: BomItem) => item.occurrences.some((o) => id === o || id.startsWith(`${o}.`));
   const missing: string[] = [];
   const anchors = items.flatMap((item) => {
-    const own = straight.filter((l) => belongs(l.line.deterministicId, item));
-    if (own.length === 0) { missing.push(item.item); return []; }
+    const own = straight.filter((l) => within(l.line.deterministicId, item.occurrences) && !within(l.line.deterministicId, item.listed ?? []));
+    if (own.length === 0) {
+      // A subassembly of which every part has its own number needs no balloon.
+      if (!item.listed?.length) missing.push(item.item);
+      return [];
+    }
     // Where parts touch, their lines coincide and an arrow would not show which one is meant.
     const others = straight.filter((l) => !own.includes(l));
     const clear = own.filter((l) => !others.some((o) => Math.hypot(o.at.x - l.at.x, o.at.y - l.at.y) < 1));

@@ -193,6 +193,9 @@ export function parseDocumentUrl(value: string): string {
 }
 
 
+/** Onshape computes a configuration it has not shown before on request, which can take over half a minute. */
+const API_TIMEOUT = 120_000;
+
 /** Call one of the addresses the Onshape web app itself uses, from inside the signed-in page. */
 export async function pageApi<T>(shim: Shim, path: string, body?: unknown): Promise<T> {
   const result = await shim.evaluate<{ status: number; text: string }>(`(async () => {
@@ -203,7 +206,7 @@ export async function pageApi<T>(shim: Shim, path: string, body?: unknown): Prom
       ${body === undefined ? '' : `body: ${js(js(body))},`}
     });
     return { status: res.status, text: await res.text() };
-  })()`);
+  })()`, API_TIMEOUT);
   if (!result || result.status < 200 || result.status >= 300) {
     throw new OnshapeError(result?.status === 401 ? 'auth' : 'api', `Onshape answered ${result?.status ?? 'nothing'} for ${path.split('?')[0]}: ${(result?.text ?? '').slice(0, 200)}`);
   }

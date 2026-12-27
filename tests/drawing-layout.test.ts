@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { cornerAt, describeView, overlaps, placeBalloons, placeDimension, readView, type Extent, type ViewLine } from '../src/drawing-layout';
-import { asDimensions, bomItems, takenAreas, viewNames, type BomTable } from '../src/tools/annotations';
+import { alreadyThere, asDimensions, bomItems, isMisnumbered, takenAreas, viewNames, type BomTable } from '../src/tools/annotations';
 import type { Sheet } from '../src/tools/drawings';
 
 const line = (id: string, a: [number, number], b: [number, number], over: Partial<ViewLine> = {}): ViewLine => ({ type: 'line', visible: true, uniqueId: id, deterministicId: id, geometryClass: 'NORMAL', data: { start: [a[0] / 1000, a[1] / 1000, 0], end: [b[0] / 1000, b[1] / 1000, 0] }, ...over });
@@ -72,8 +72,32 @@ test('part ids match whole, not by their first letters', () => {
 
 const table = (rows: string[][]): BomTable => ({ bomType: 'StructuredMultiLevel', reference: { elementId: 'e' }, position: { coordinate: [100, 50, 0] }, formatting: { fixedCorners: 'FixedCornerBottomRight', tableColumnWidth: [{ columnWidth: 40 }], tableRowHeight: [{ rowHeight: 10 }, { rowHeight: 10 }] }, cells: rows.flatMap(([item, name], row) => [{ row, propertyId: 'item', content: item! }, { row, propertyId: 'name', content: name! }]) });
 const bom = { headers: [{ id: 'i', propertyName: 'item' }, { id: 'n', propertyName: 'name' }], rows: [['1', 'corpus'], ['1.1', 'panel'], ['2', 'foot']].map(([i, n]) => ({ relatedOccurrences: [n!], headerIdToValue: { i, n } })) };
-test('a subassembly gets no balloon when its parts are listed', () => {
-  expect(bomItems(bom, table([['1', 'corpus'], ['1.1', 'panel'], ['2', 'foot']])).map((i) => i.item)).toEqual(['1.1', '2']);
+test('a subassembly gets a balloon only for parts without a number of their own', () => {
+  expect(bomItems(bom, table([['1', 'corpus'], ['1.1', 'panel'], ['2', 'foot']])).map((i) => i.listed)).toEqual([['panel'], [], []]);
+  const numbers = (view: typeof cabinet) => placeBalloons(view, [{ item: '1', name: 'base', occurrences: ['base'], listed: ['base.bend'] }, { item: '1.1', name: 'bend', occurrences: ['base.bend'] }], [], frame);
+  const bend = box('base.bend', 0, 0, 100, 100);
+  expect(numbers(readView('Front', bend, matrix))).toMatchObject({ placed: [{ item: '1.1' }], missing: [] });
+  expect(numbers(readView('Front', [...bend, ...box('base.steel', 300, 0, 100, 100)], matrix)).placed.map((p) => p.item).sort()).toEqual(['1', '1.1']);
+});
+test('a balloon is wrong when its part has another number now', () => {
+  const now = [{ item: '1', name: 'base', occurrences: ['base'] }, { item: '1.1', name: 'bend', occurrences: ['base.bend'] }, { item: '2', name: 'side', occurrences: ['side'] }];
+  const wrong = (contents: string, deterministicId?: string) => isMisnumbered({ contents, leaderPosition: { deterministicId } }, now);
+  expect(wrong('1', 'side.a')).toBe(true);
+  expect(wrong('9', 'side.a')).toBe(true);
+  expect(wrong('2', 'side.a')).toBe(false);
+  expect(wrong('1', 'base.bend.a')).toBe(false);
+  expect(wrong('glue', 'side.a')).toBe(false);
+  expect(wrong('1', 'unlisted.a')).toBe(false);
+  expect(wrong('1')).toBe(false);
+});
+test('a dimension counts as present only in the same view, direction and place', () => {
+  const existing: Sheet = { name: 'S', width: 420, height: 297, views: [], annotations: [{ type: 'Onshape::Dimension::LineToLine', lineToLineDimension: { measurement: 600, rotation: 180, edge1: { viewId: 'v' }, boundingBoxPoints: { min: { x: 70, y: 100 }, max: { x: 130, y: 120 } } } }] };
+  const wanted = { length: 600, start: 70, end: 130 };
+  expect(alreadyThere(existing, 'v', 'horizontal', wanted)).toBe(true);
+  expect(alreadyThere(existing, 'w', 'horizontal', wanted)).toBe(false);
+  expect(alreadyThere(existing, 'v', 'vertical', wanted)).toBe(false);
+  expect(alreadyThere(existing, 'v', 'horizontal', { length: 600, start: 80, end: 140 })).toBe(false);
+  expect(alreadyThere(existing, 'v', 'horizontal', { ...wanted, length: 580 })).toBe(false);
 });
 test('a parts list that no longer matches the assembly is refused', () => {
   expect(() => bomItems(bom, table([['1', 'corpus'], ['1.1', 'foot'], ['2', 'panel']]))).toThrow('Update the drawing first');

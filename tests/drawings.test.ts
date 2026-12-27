@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { findParam, type Param } from '../src/page';
 import { isFreeTab, parseShortcut } from '../src/shim';
 import { describeBody, describeBox } from '../src/tools/analysis';
-import { asArea, describeSheet, emptyFields, hasConfiguration, isPartMarker, matchProperties, misplaced, readableConfiguration, type Sheet } from '../src/tools/drawings';
+import { asArea, changedDimensions, describeSheet, emptyFields, hasConfiguration, isPartMarker, matchProperties, misplaced, readableConfiguration, type Sheet } from '../src/tools/drawings';
 
 const note = (contents: string, x: number, y: number) => ({ type: 'Onshape::Note', note: { contents, isDangling: false, boundingBoxPoints: { min: { x, y }, max: { x: x + 10, y: y + 3 } } } });
 const dimension = (value: string, isDangling: boolean) => ({ type: 'Onshape::Dimension::PointToPoint', pointToPointDimension: { displayedValue: value, isDangling, boundingBoxPoints: { min: { x: 10, y: 20 }, max: { x: 30, y: 40 } } } });
@@ -13,6 +13,12 @@ test('only dimensions that lost their reference are reported, with value and pla
   expect(text).toContain('2 dimensions and symbols');
   expect(text).toContain('BROKEN dimension "50.00" near 20, 30 mm');
   expect(text).not.toContain('80.00');
+});
+test('dimensions that measure nothing or silently changed are reported', () => {
+  const measured = (logicalId: string, measurement: number) => ({ type: 'Onshape::Dimension::LineToLine', lineToLineDimension: { logicalId, measurement, displayedValue: measurement.toFixed(2) } });
+  const [before, after] = [sheet({ annotations: [measured('a', 598), measured('b', 48), measured('c', 70)] }), sheet({ annotations: [measured('a', 0), measured('b', 2), measured('c', 70)] })];
+  expect(describeSheet(after, [])).toContain('BROKEN dimension "0.00" (both ends are in the same place)');
+  expect(changedDimensions(before, after)).toEqual(['48.00 -> 2.00']);
 });
 test('views are grouped by the model and configuration they show', () => {
   const reference = { elementId: 'e1', idTag: 'JLD', configuration: 'Hoogte=35+mm;Type=A%2FB' };

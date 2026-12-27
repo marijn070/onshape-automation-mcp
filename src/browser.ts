@@ -35,6 +35,8 @@ export function prepareProfile(dir: string): void {
   renameSync(`${file}.tmp`, file);
 }
 
+export const WINDOW_SIZE = { width: 1600, height: 1000 };
+
 /**
  * Flags shared by the visible login window and the background browser.
  * Scale factor 1 keeps screenshot pixels equal to page pixels on fractionally scaled displays.
@@ -43,7 +45,7 @@ export function browserArgs(port: number, dir: string, mode: 'background' | 'log
   return [
     `--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1',
     `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check',
-    '--force-device-scale-factor=1', '--window-size=1600,1000',
+    '--force-device-scale-factor=1', `--window-size=${WINDOW_SIZE.width},${WINDOW_SIZE.height}`,
     // No window at all, so nothing can take focus. EGL gives WebGL without a display server.
     // Extensions stay on for the login window, so a password manager can fill in the form.
     ...(mode === 'background' ? ['--disable-extensions', '--headless=new', '--use-angle=gl-egl', '--ignore-gpu-blocklist'] : []),

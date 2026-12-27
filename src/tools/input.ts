@@ -2,16 +2,15 @@ import { OnshapeError } from '../errors';
 import { asNumber, asString } from '../validate';
 import type { ScheduleFn } from '../rateLimiter';
 import type { ToolSpec } from '../toolTypes';
-import { js, sleep, type Shim } from '../page';
+import { js, openEditor, sleep, type Shim } from '../page';
 
 interface Hit { x: number; y: number }
-const EDITOR_FRAME = /^https:\/\/[^/]*drawing[^/]*\.onshape\.com\//;
 const ACTIONS = ['click', 'double_click', 'right_click', 'hover', 'drag', 'scroll'];
 
 /** Page code that finds the innermost visible elements whose tooltip, name or text is `label`. */
 const findLabel = (label: string) => `(() => {
-  const clean = (s) => (s || '').replace(/<[^>]*>|&nbsp;/g, ' ').replace(/\\s+/g, ' ').trim().toLowerCase();
-  const wanted = ${js(label.trim().toLowerCase())};
+  const clean = (s) => (s || '').replace(/<[^>]*>|&nbsp;/g, ' ').replace(/…/g, '...').replace(/\\s+/g, ' ').trim().toLowerCase();
+  const wanted = clean(${js(label)});
   const same = (s) => { const c = clean(s); return c === wanted || c.replace(/ \\([^)]*\\)$/, '') === wanted; };
   const hits = [...document.querySelectorAll('body *')].filter((e) => {
     const r = e.getBoundingClientRect();
@@ -26,12 +25,22 @@ const findLabel = (label: string) => `(() => {
 })()`;
 
 async function locate(shim: Shim, label: string): Promise<Hit> {
-  const offset = await shim.evaluate<Hit>(`(() => { const r = [...document.querySelectorAll('iframe')].find((f) => /drawing[^/]*\\.onshape\\.com/.test(f.src))?.getBoundingClientRect(); return r?.width ? { x: r.x, y: r.y } : null; })()`);
+  // A menu or dialog that was just opened needs a moment to appear.
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    const hits = await findHits(shim, label);
+    if (hits.length === 1) return hits[0]!;
+    if (hits.length > 1) throw new OnshapeError('validation', `${hits.length} things are labelled "${label}", use one of these positions: ${hits.map((h) => `${h.x},${h.y}`).join(' | ')}`);
+    if (Date.now() >= deadline) throw new OnshapeError('validation', `Nothing visible is labelled "${label}".`);
+    await sleep(200);
+  }
+}
+
+async function findHits(shim: Shim, label: string): Promise<Hit[]> {
   const inPage = (await shim.evaluate<Hit[]>(findLabel(label))) ?? [];
-  const inFrame = offset ? ((await shim.evaluateInFrame<Hit[]>(EDITOR_FRAME, findLabel(label))) ?? []).map((p) => ({ x: p.x + offset.x, y: p.y + offset.y })) : [];
-  const hits = [...inPage, ...inFrame];
-  if (hits.length !== 1) throw new OnshapeError('validation', hits.length === 0 ? `Nothing visible is labelled "${label}".` : `${hits.length} things are labelled "${label}", use one of these positions: ${hits.map((h) => `${h.x},${h.y}`).join(' | ')}`);
-  return hits[0]!;
+  const editor = await openEditor(shim);
+  const inFrame = (await editor?.evaluate<Hit[]>(findLabel(label))) ?? [];
+  return [...inPage, ...inFrame.map((p) => ({ x: p.x + editor!.x, y: p.y + editor!.y }))];
 }
 
 export function makeInputTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] {

@@ -11,6 +11,7 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const js = (value: unknown) => JSON.stringify(value);
 
 const SIGNED_OUT = '__signed_out__';
+const OTHER_FOLDER = '__other_folder__';
 export const TABS = `[...document.querySelectorAll('.os-tab-bar-tab')]`;
 const TAB_NAME = `((t) => (t.querySelector('.os-tab-name')?.textContent || '').trim())`;
 export const FEATURES = `[...document.querySelectorAll('div.os-list-item[data-id]')]`;
@@ -29,13 +30,22 @@ export async function waitFor<T>(shim: Ui, expression: string, what: string, tim
 
 /** Click with real input events: Onshape ignores synthetic DOM clicks on tabs and lists. */
 export async function clickElement(shim: Ui, element: string, what: string, how: 'left' | 'right' | 'double' = 'left'): Promise<void> {
-  const p = await waitFor<Point>(shim, `(() => {
+  const place = () => waitFor<Point>(shim, `(() => {
     const el = ${element};
     if (!el) return null;
     el.scrollIntoView({ block: 'nearest' });
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 ? { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) } : null;
   })()`, what);
+  // Lists and menus appear first and then move to their place, so wait until the element stands still.
+  let p = await place();
+  for (let look = 0; look < 20; look++) {
+    await sleep(100);
+    const next = await place();
+    const still = next.x === p.x && next.y === p.y;
+    p = next;
+    if (still) break;
+  }
   await shim.hoverAt(p.x, p.y);
   if (how === 'double') await shim.doubleClickAt(p.x, p.y);
   else await shim.clickAt(p.x, p.y, how);
@@ -43,27 +53,38 @@ export async function clickElement(shim: Ui, element: string, what: string, how:
 
 export const tabNames = async (shim: Shim) => (await shim.evaluate<string[]>(`${TABS}.map(${TAB_NAME})`)) ?? [];
 
+/** The id of the open tab. The address changes at once when another tab is opened, the rest of the page follows. */
+const OPEN_ID = `location.pathname.match(/\\/e\\/(\\w+)/)?.[1]`;
+const barTab = (id: string) => `${TABS}.find((t) => t.dataset.id === ${id})`;
+
 export async function waitForActiveTab(shim: Shim): Promise<string> {
-  const tab = await waitFor<string>(shim, `(() => {
+  const state = `(() => {
     if (location.pathname.startsWith('/signin')) return ${js(SIGNED_OUT)};
-    const tab = document.querySelector('.os-tab-bar-tab.active');
-    if (!tab) return null;
+    const tab = ${barTab(OPEN_ID)};
+    // The bar only holds the tabs of one folder, which need not be the folder of the open tab.
+    if (!tab) return ${OPEN_ID} && ${TABS}.length > 0 ? ${js(OTHER_FOLDER)} : null;
     const ready = ${EDITOR} || ${FEATURES}.length > 0 || !/partstudio|featurestudio|feature-studio/.test(tab.dataset.iconSrc || '');
-    return ready ? ${TAB_NAME}(tab) : null;
-  })()`, 'a document tab to load (is a document open? use open_page with its link)', 45_000);
+    return ready && tab.classList.contains('active') ? ${TAB_NAME}(tab) : null;
+  })()`;
+  let tab: string;
+  do {
+    tab = await waitFor<string>(shim, state, 'a document tab to load (is a document open? use open_page with its link)', 45_000);
+    if (tab !== OTHER_FOLDER) break;
+    await sleep(1_000); // While a page loads, the bar can be one step behind.
+  } while ((await shim.evaluate<string>(state)) !== OTHER_FOLDER);
   if (tab === SIGNED_OUT) throw new OnshapeError('auth', 'Onshape is signed out. Ask the user to run "bun run login" in the folder of this server.');
-  return tab;
+  return tab === OTHER_FOLDER ? (await listTabs(shim)).open!.name : tab;
 }
 
-export async function openTab(shim: Shim, name: string): Promise<void> {
+/** Open a tab, also when it is in a folder that is not showing. */
+export async function openTab(shim: Shim, wanted: string | Tab): Promise<void> {
   await waitForActiveTab(shim);
-  const names = await tabNames(shim);
-  const matches = names.filter((n) => n === name).length;
-  if (matches !== 1) throw new OnshapeError('validation', `${matches} tabs are named "${name}". Tabs: ${names.join(', ')}`);
-  const active = `${TAB_NAME}(document.querySelector('.os-tab-bar-tab.active')) === ${js(name)}`;
-  if (!(await shim.evaluate<boolean>(active))) {
-    await clickElement(shim, `${TABS}.find((t) => ${TAB_NAME}(t) === ${js(name)})`, `tab "${name}"`);
-    await waitFor(shim, active, `tab "${name}" to become active`);
+  const tab = typeof wanted === 'string' ? (await findTab(shim, wanted)).tab : wanted;
+  const isOpen = `${OPEN_ID} === ${js(tab.id)}`;
+  if (!(await shim.evaluate<boolean>(isOpen))) {
+    if (await shim.evaluate<boolean>(`!!${barTab(js(tab.id))}`)) await clickElement(shim, barTab(js(tab.id)), `tab "${tab.name}"`);
+    else await shim.evaluate(`location.href = ${js(`https://cad.onshape.com/documents/${tab.path}`)}`);
+    await waitFor(shim, isOpen, `tab "${tab.name}" to open`, 20_000);
     // The previous tab's content stays in the DOM for a moment after the switch.
     await sleep(1_000);
   }
@@ -102,18 +123,40 @@ async function chooseFromList(shim: Shim, item: string, param: Param, value: str
     await shim.pressKey('Escape', 'Escape');
     throw new OnshapeError('validation', `"${param.label}" has no option "${value}". Options: ${options.join(', ')}`);
   }
-  await clickElement(shim, `${LIST_ROWS}.find((r) => r.textContent.trim() === ${js(value)})`, `option "${value}"`);
+  // A busy page can lose a click. The list closes when it was received.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await clickElement(shim, `${LIST_ROWS}.find((r) => r.textContent.trim() === ${js(value)})`, `option "${value}"`);
+    for (let wait = 0; wait < 8; wait++) {
+      await sleep(250);
+      if (await shim.evaluate<boolean>(`${LIST_ROWS}.length === 0`)) return;
+    }
+  }
+  throw new OnshapeError('timeout', `The list "${param.label}" did not close after choosing "${value}"`);
 }
 
-export async function setParams(shim: Shim, box: string, wanted: Record<string, unknown>): Promise<void> {
-  for (const [key, raw] of Object.entries(wanted)) {
-    const param = findParam(await readParams(shim, box), key);
+/**
+ * Set fields of the dialog `box`. One field can show or hide another, so a field that is not there yet
+ * waits for the others. Returns the fields that the other values took away.
+ */
+export async function setParams(shim: Shim, box: string, wanted: Record<string, unknown>): Promise<string[]> {
+  const before = await readParams(shim, box);
+  const waiting = Object.entries(wanted);
+  while (waiting.length > 0) {
+    const params = await readParams(shim, box);
+    const next = waiting.findIndex(([key]) => params.some((p) => p.id === key || p.label === key));
+    if (next === -1) {
+      for (const [key] of waiting) findParam([...params, ...before.filter((b) => !params.some((p) => p.id === b.id))], key);
+      return waiting.map(([key]) => key);
+    }
+    const [[key, raw]] = waiting.splice(next, 1) as [[string, unknown]];
+    const param = findParam(params, key);
     const value = String(raw);
     const item = `${box}.querySelector('.os-parameter-list-item[data-parameter-id=${js(param.id)}]')`;
     const input = `${item}.querySelector('input')`;
     if (param.kind === 'checkbox') {
       if (value !== 'true' && value !== 'false') throw new OnshapeError('validation', `"${key}" is a checkbox: use true or false.`);
-      if (param.value !== value) await clickElement(shim, input, `checkbox "${key}"`);
+      // The real checkbox has no width, a drawn one covers it.
+      if (param.value !== value) await clickElement(shim, `(${item}.querySelector('.os-checkbox-indicator') ?? ${input})`, `checkbox "${key}"`);
     } else if (param.kind === 'list') {
       await chooseFromList(shim, item, param, value);
     } else if (param.kind === 'text') {
@@ -127,11 +170,17 @@ export async function setParams(shim: Shim, box: string, wanted: Record<string, 
     await sleep(400);
     // Set both for unreadable values and when the feature's own code blames this parameter.
     const invalid = param.kind === 'list' ? '' : await shim.evaluate<string>(`${input}.classList.contains('os-invalid-textbox') ? (${input}.dataset.automationTooltipText || 'no reason given') : ''`);
-    const after = (await readParams(shim, box)).find((p) => p.id === param.id);
+    // A chosen value can take a moment to appear in the dialog, longer when Onshape is busy.
+    let after = (await readParams(shim, box)).find((p) => p.id === param.id);
+    for (let wait = 0; wait < 40 && !invalid && param.kind !== 'text' && after?.value !== value; wait++) {
+      await sleep(250);
+      after = (await readParams(shim, box)).find((p) => p.id === param.id);
+    }
     if (invalid || !after || (param.kind !== 'text' && after.value !== value)) {
       throw new OnshapeError('validation', `Onshape did not accept "${value}" for "${key}" (${invalid || `it shows "${after?.value ?? ''}"`}). Nothing was changed.`);
     }
   }
+  return [];
 }
 
 export function parseDocumentUrl(value: string): string {
@@ -163,13 +212,41 @@ export async function pageApi<T>(shim: Shim, path: string, body?: unknown): Prom
 
 export interface Tab { id: string; name: string; elementType: string; path: string }
 
-/** Look up a tab of the open document without switching to it. Default: the active tab. */
-export async function findTab(shim: Shim, name?: string): Promise<{ tab: Tab; all: Tab[] }> {
-  if (name === undefined) await waitForActiveTab(shim);
+async function listTabs(shim: Shim): Promise<{ open?: Tab; all: Tab[] }> {
   const at = await waitFor<string[]>(shim, `location.pathname.match(/^\\/documents\\/(\\w+)\\/([wvm])\\/(\\w+)\\/e\\/(\\w+)/)?.slice(1)`, 'a document to be open (use open_page with its link)', 20_000);
   const where = `d/${at[0]}/${at[1]}/${at[2]}`;
   const all = (await pageApi<Omit<Tab, 'path'>[]>(shim, `/api/documents/${where}/elements`)).map((e) => ({ id: e.id, name: e.name, elementType: e.elementType, path: `${where}/e/${e.id}` }));
-  const matches = all.filter((t) => (name === undefined ? t.id === at[3] : t.name === name));
-  if (matches.length !== 1) throw new OnshapeError('validation', `${matches.length} tabs are named "${name ?? at[3]}". Tabs: ${all.map((t) => t.name).join(', ')}`);
+  return { open: all.find((t) => t.id === at[3]), all };
+}
+
+/** Look up a tab of the open document without switching to it, in any folder. Default: the open tab. */
+export async function findTab(shim: Shim, name?: string): Promise<{ tab: Tab; all: Tab[] }> {
+  if (name === undefined) await waitForActiveTab(shim);
+  const { open, all } = await listTabs(shim);
+  if (name === undefined) {
+    if (!open) throw new OnshapeError('validation', 'The open tab no longer exists. Name another one.');
+    return { tab: open, all };
+  }
+  const matches = all.filter((t) => t.name === name);
+  if (matches.length !== 1) throw new OnshapeError('validation', `${matches.length} tabs are named "${name}". ${matches.length > 1 ? 'Open the right one with its link first, then leave out the name' : `Tabs: ${all.map((t) => t.name).join(', ')}`}.`);
   return { tab: matches[0]!, all };
+}
+
+const DRAWING_HOST = '^https://[^/]*drawing[^/]*\\.onshape\\.com/';
+/** Every drawing that was opened keeps an editor in the page, all of the same size. Only the address tells them apart. */
+export const OPEN_EDITOR = `[...document.querySelectorAll('iframe')].find((f) => new RegExp(${js(DRAWING_HOST)}).test(f.src) && new URL(f.src).searchParams.get('elementId') === ${OPEN_ID})`;
+
+/** The editor of the open drawing is a page of its own inside the Onshape page: same functions, shifted coordinates. */
+export async function openEditor(shim: Shim): Promise<(Ui & Point) | undefined> {
+  const at = await shim.evaluate<Point & { id: string }>(`(() => { const r = ${OPEN_EDITOR}?.getBoundingClientRect(); return r?.width ? { x: r.x, y: r.y, id: ${OPEN_ID} } : null; })()`);
+  if (!at) return undefined;
+  const url = new RegExp(`${DRAWING_HOST}.*[?&]elementId=${at.id}(&|$)`);
+  return {
+    x: at.x,
+    y: at.y,
+    evaluate: (expression, timeoutMs) => shim.evaluateInFrame(url, expression, timeoutMs),
+    hoverAt: (x, y) => shim.hoverAt(x + at.x, y + at.y),
+    clickAt: (x, y, button) => shim.clickAt(x + at.x, y + at.y, button),
+    doubleClickAt: (x, y) => shim.doubleClickAt(x + at.x, y + at.y),
+  };
 }

@@ -2,11 +2,12 @@ import { OnshapeError } from '../errors';
 import { asBool, asNumber, asString } from '../validate';
 import type { ScheduleFn } from '../rateLimiter';
 import type { ToolSpec } from '../toolTypes';
-import { clickElement, findTab, js, openTab, pageApi, readParams, setParams, sleep, waitFor, type Param, type Shim, type Tab, type Ui } from '../page';
+import type { Extent, Point2 } from '../drawing-layout';
+import { clickElement, findTab, js, OPEN_EDITOR, openEditor, openTab, pageApi, readParams, setParams, sleep, waitFor, type Param, type Shim, type Tab, type Ui } from '../page';
 
-const FRAME_URL = /^https:\/\/[^/]*drawing[^/]*\.onshape\.com\//;
-const FRAME_ELEMENT = `[...document.querySelectorAll('iframe')].find((f) => /^https:\\/\\/[^/]*drawing[^/]*\\.onshape\\.com\\//.test(f.src) && f.getBoundingClientRect().width > 0)`;
-const LOCKED = `[...document.querySelectorAll('.take-connection-lock')].find((b) => b.getBoundingClientRect().width > 0)`;
+// A drawing that was opened earlier stays in the page, so only what is really on top counts.
+const LOCKED = `[...document.querySelectorAll('.take-connection-lock')].find((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); })`;
+const LOADING = `[...document.querySelectorAll('.loading-progress-message')].some((e) => /drawing/i.test(e.textContent) && e.getBoundingClientRect().width > 0)`;
 
 // Inside the drawing frame.
 const SHEET_ROWS = `[...document.querySelectorAll('#COsSheetManager ul.Wt-tv-root > li')]`;
@@ -25,17 +26,15 @@ const DIALOG = `[...document.querySelectorAll('.ns-dialog-frame')].find((d) => d
 const CANCEL = `[...${DIALOG}.querySelectorAll('.ns-dialog-button-cancel')].find((b) => b.getBoundingClientRect().width > 0)`;
 const PICK_ROWS = `[...(${DIALOG}?.querySelectorAll('.child-item-container') ?? [])]`;
 
-interface Point2 { x: number; y: number }
-interface Extent { min: Point2; max: Point2 }
-interface Reference { elementId: string; idTag?: string; configuration?: string; versionId?: string; documentId?: string }
-interface Annotation { type: string; [payload: string]: unknown }
-interface AnnotationBody { isDangling?: boolean; displayedValue?: string; contents?: string; boundingBoxPoints?: Extent; startPoint?: { coordinate: number[] }; endPoint?: { coordinate: number[] } }
-interface View { name: string; boundingBoxPoints?: Extent; reference?: Reference; errorState?: { value: number; description: string } }
+export interface Reference { elementId: string; idTag?: string; configuration?: string; versionId?: string; documentId?: string }
+export interface Annotation { type: string; [payload: string]: unknown }
+interface AnnotationBody { logicalId?: string; isDangling?: boolean; displayedValue?: string; contents?: string; boundingBoxPoints?: Extent; startPoint?: { coordinate: number[] }; endPoint?: { coordinate: number[] } }
+export interface View { name: string; viewId?: string; viewToPaperMatrix?: { items: number[] }; boundingBoxPoints?: Extent; reference?: Reference; errorState?: { value: number; description: string } }
 export interface Sheet { name: string; width: number; height: number; scale?: { numerator: number; denumerator: number }; titleBlock?: { boundingBoxPoints?: Extent }; views: View[]; annotations: Annotation[] }
 interface Property { name: string; value: unknown; propertyId: string; editable: boolean; valueType: string }
 
-const plainText = (raw: string) => raw.replace(/\\P/g, ' ').replace(/\\[A-Za-z][^;\\{}]*;/g, '').replace(/[{}]/g, '').trim();
-const bodyOf = (a: Annotation) => (Object.entries(a).find(([key]) => key !== 'type')?.[1] ?? {}) as AnnotationBody;
+export const plainText = (raw: string) => raw.replace(/\\P/g, ' ').replace(/\\[A-Za-z][^;\\{}]*;/g, '').replace(/[{}]/g, '').trim();
+export const bodyOf = (a: Annotation) => (Object.entries(a).find(([key]) => key !== 'type')?.[1] ?? {}) as AnnotationBody;
 
 /** "Hoogte=35+mm;Type=A" as shown to people: "Hoogte=35 mm, Type=A". */
 export function readableConfiguration(raw: string | undefined): string {
@@ -59,7 +58,7 @@ export function emptyFields(sheet: Sheet): string[] {
 }
 
 /** The border drawn on the sheet, or the edge of the paper when there is none. */
-function frameOf(sheet: Sheet): Extent {
+export function frameOf(sheet: Sheet): Extent {
   const paper = { min: { x: 0, y: 0 }, max: { x: sheet.width, y: sheet.height } };
   const lines = sheet.annotations.filter((a) => a.type === 'Onshape::Line').map(bodyOf)
     .flatMap((l) => (l.startPoint && l.endPoint ? [[l.startPoint.coordinate, l.endPoint.coordinate] as [number[], number[]]] : []));
@@ -70,7 +69,7 @@ function frameOf(sheet: Sheet): Extent {
 }
 
 /** Onshape reports a view larger than what is drawn: 5% of its longest side is added all around. */
-const viewMargin = (box: Extent) => Math.max(box.max.x - box.min.x, box.max.y - box.min.y) / 22;
+export const viewMargin = (box: Extent) => Math.max(box.max.x - box.min.x, box.max.y - box.min.y) / 22;
 
 /** Views, dimensions and symbols that stick out of the frame or cover the title block. */
 export function misplaced(sheet: Sheet): string[] {
@@ -119,7 +118,7 @@ export function describeSheet(sheet: Sheet, tabs: Pick<Tab, 'id' | 'name'>[]): s
   return lines.join('\n');
 }
 
-async function exportSheets(shim: Shim, tab: Tab): Promise<Sheet[]> {
+export async function exportSheets(shim: Shim, tab: Tab): Promise<Sheet[]> {
   const job = await pageApi<{ id: string }>(shim, `/api/drawings/${tab.path}/translations`, { formatName: 'DRAWING_JSON', level: 'full', storeInDocument: false, destinationName: tab.name });
   for (let attempt = 0; attempt < 60; attempt++) {
     await sleep(1_000);
@@ -132,7 +131,7 @@ async function exportSheets(shim: Shim, tab: Tab): Promise<Sheet[]> {
   throw new OnshapeError('timeout', 'Onshape did not finish reading the drawing within a minute');
 }
 
-async function findDrawing(shim: Shim, name: unknown): Promise<{ tab: Tab; all: Tab[] }> {
+export async function findDrawing(shim: Shim, name: unknown): Promise<{ tab: Tab; all: Tab[] }> {
   const found = await findTab(shim, name === undefined ? undefined : asString(name, 'tab'));
   // Drawings are "application" tabs; asking for sheets of anything else gives an unclear error.
   if (found.tab.elementType !== 'APPLICATION') throw new OnshapeError('validation', `"${found.tab.name}" is not a drawing.`);
@@ -154,25 +153,16 @@ export function matchProperties(properties: Property[], wanted: Record<string, u
   });
 }
 
-/** The drawing editor is a page of its own inside the Onshape page: same functions, shifted coordinates. */
-async function drawingFrame(shim: Shim): Promise<Ui> {
-  const offset = await waitFor<Point2>(shim, `(() => { const r = ${FRAME_ELEMENT}?.getBoundingClientRect(); return r ? { x: r.x, y: r.y } : null; })()`, 'the drawing editor', 45_000);
-  return {
-    evaluate: (expression, timeoutMs) => shim.evaluateInFrame(FRAME_URL, expression, timeoutMs),
-    hoverAt: (x, y) => shim.hoverAt(x + offset.x, y + offset.y),
-    clickAt: (x, y, button) => shim.clickAt(x + offset.x, y + offset.y, button),
-    doubleClickAt: (x, y) => shim.doubleClickAt(x + offset.x, y + offset.y),
-  };
-}
-
 async function openDrawing(shim: Shim, tab: Tab, takeOver: boolean): Promise<Ui> {
-  await openTab(shim, tab.name);
-  const state = await waitFor<string>(shim, `${LOCKED} ? 'locked' : ${FRAME_ELEMENT} ? 'ready' : null`, 'the drawing editor', 45_000);
+  await openTab(shim, tab);
+  const state = await waitFor<string>(shim, `${LOCKED} ? 'locked' : ${OPEN_EDITOR} && !${LOADING} ? 'ready' : null`, 'the drawing to load', 60_000);
   if (state === 'locked') {
     if (!takeOver) throw new OnshapeError('validation', `"${tab.name}" is open in another window, and only one window can have a drawing open. Ask the user to close it, or pass takeOver: true if they agree that it closes there.`);
     await clickElement(shim, LOCKED, 'the button that takes over the drawing');
   }
-  const frame = await drawingFrame(shim);
+  await waitFor(shim, `!!${OPEN_EDITOR} && !${LOADING}`, 'the drawing to load', 60_000);
+  const frame = await openEditor(shim);
+  if (!frame) throw new OnshapeError('api', `The editor of "${tab.name}" is not showing`);
   // A drawing that was just loaded has no sheet list until its panel is opened once.
   await waitFor(frame, `!!${ACTIVE_SHEET} && !!${LIST_TOGGLE}`, 'the drawing to load', 60_000);
   if (!(await frame.evaluate<boolean>(`${LIST_SHOWN} || !!${BY_SHEET}`))) {
@@ -209,7 +199,7 @@ async function openSheet(frame: Ui, name: string): Promise<void> {
 }
 
 /** Set the values in the open dialog and accept it. False when they were already set. */
-async function completeConfiguration(shim: Shim, model: { name: string; isPart: boolean }, wanted: Record<string, unknown>): Promise<{ changed: boolean; params: Param[] }> {
+async function completeConfiguration(shim: Shim, model: { name: string; isPart: boolean }, wanted: Record<string, unknown>): Promise<{ changed: boolean; params: Param[]; gone: string[] }> {
   const idle = `${DIALOG}?.querySelector('.select-item-generate-button')?.disabled === true`;
   // An assembly is used as a whole, so only a Part Studio lists parts to pick from.
   const ready = model.isPart ? `${idle} && ${PICK_ROWS}.length > 0` : idle;
@@ -217,11 +207,11 @@ async function completeConfiguration(shim: Shim, model: { name: string; isPart: 
     await waitFor(shim, `${DIALOG}?.querySelectorAll('.os-parameter-list-item').length > 0`, 'the configuration fields (does this model have a configuration?)', 15_000);
     await waitFor(shim, ready, 'the model in the dialog', 30_000);
     const before = await readParams(shim, DIALOG);
-    await setParams(shim, DIALOG, wanted);
+    const gone = await setParams(shim, DIALOG, wanted);
     const params = await readParams(shim, DIALOG);
     if (js(before) === js(params) || (await shim.evaluate<boolean>(idle))) {
       await clickElement(shim, CANCEL, 'the Cancel button');
-      return { changed: false, params };
+      return { changed: false, params, gone };
     }
     await clickElement(shim, `${DIALOG}.querySelector('.select-item-generate-button')`, 'the Generate button');
     await waitFor(shim, ready, 'the model in the new configuration', 60_000);
@@ -236,12 +226,18 @@ async function completeConfiguration(shim: Shim, model: { name: string; isPart: 
     }
     await clickElement(shim, `${DIALOG}.querySelector('.ns-dialog-button-ok')`, 'the OK button');
     await waitFor(shim, `!${DIALOG}`, 'the dialog to close', 15_000);
-    return { changed: true, params };
+    return { changed: true, params, gone };
   } catch (e) {
     if (await shim.evaluate<boolean>(`!!${DIALOG}`)) await clickElement(shim, CANCEL, 'the Cancel button').catch(() => {});
     throw e;
   }
 }
+
+/**
+ * Whether the sheet list shows a part, not an assembly. Its marker reads
+ * versionStyle-<tab>-[<version, for another document>-][<part>-]<true|false>-<configuration>
+ */
+export const isPartMarker = (marker: string) => !/^(?:true|false)-/.test(marker.replace(/^.*versionStyle-[0-9a-f]{24}-(?:[0-9a-f]{24}-)?/, ''));
 
 /** Whether a reference has all values of a configuration written as get_drawing shows it, e.g. "Hoogte=35 mm, Type=A". */
 export function hasConfiguration(marker: string, shown: string): boolean {
@@ -254,7 +250,7 @@ export function hasConfiguration(marker: string, shown: string): boolean {
 
 async function changeConfiguration(shim: Shim, frame: Ui, sheet: string, reference: string | undefined, current: string | undefined, wanted: Record<string, unknown>): Promise<string> {
   const rows = `[...${SHEET_ROWS}.find((li) => ${SHEET_NAME}(li) === ${js(sheet)}).querySelectorAll('.xenon-reference-ele-parent')]`;
-  const MARKER = `((r) => r.querySelector('.xenon-reference-version')?.className || '')`;
+  const MARKER = `((r) => r.querySelector('.xenon-reference-version')?.className.match(/versionStyle-\\S*/)?.[0] || '')`;
   const all = (await frame.evaluate<Array<{ name: string; marker: string }>>(`${rows}.map((r) => ({ name: (${LABEL}(r)?.textContent || '').trim(), marker: ${MARKER}(r) }))`)) ?? [];
   const matches = all.filter((r) => (reference === undefined || r.name === reference) && (current === undefined || hasConfiguration(r.marker, current)));
   if (matches.length !== 1) {
@@ -267,8 +263,8 @@ async function changeConfiguration(shim: Shim, frame: Ui, sheet: string, referen
   const same = `${rows}.filter((r) => (${LABEL}(r)?.textContent || '').trim() === ${js(name)} && ${MARKER}(r) === ${js(marker)})`;
   await clickElement(frame, `${LABEL}(${same}[0])`, `reference "${name}"`, 'right');
   await clickElement(frame, `${MENU_ITEMS}.find((e) => /^Change configuration/.test(e.textContent.trim()))`, 'the "Change configuration" menu item');
-  const { changed, params } = await completeConfiguration(shim, { name, isPart: /versionStyle-[0-9a-f]{24}-(?!(?:true|false)-)/.test(marker) }, wanted);
-  const values = params.map((p) => `${p.label}=${p.value}`).join(', ');
+  const { changed, params, gone } = await completeConfiguration(shim, { name, isPart: isPartMarker(marker) }, wanted);
+  const values = `${params.map((p) => `${p.label}=${p.value}`).join(', ')}${gone.length > 0 ? ` (${gone.join(', ')} does not exist with these values)` : ''}`;
   if (!changed) return `"${name}" on ${sheet} already had these values (${values}).`;
   await waitFor(frame, `${rows}.length > 0 && ${same}.length === 0`, `the views of "${name}" to update`, 60_000);
   await sleep(1_500); // Dimensions are attached again just after the views.
@@ -279,7 +275,7 @@ async function changeConfiguration(shim: Shim, frame: Ui, sheet: string, referen
 
 /** Leave the running command and clear the selection. Keys only reach the drawing while its frame has the focus. */
 async function deselect(shim: Shim): Promise<void> {
-  await shim.evaluate(`${FRAME_ELEMENT}?.focus()`);
+  await shim.evaluate(`${OPEN_EDITOR}?.focus()`);
   await shim.pressShortcut('Escape');
   await sleep(200);
   await shim.pressShortcut('Escape');
@@ -341,7 +337,7 @@ async function zoomDrawing(shim: Shim, frame: Ui, sheet: Sheet, area: Rect | und
   }
   await shim.hoverAt(700, 20); // The empty page header.
   await deselect(shim); // The click on the second corner also selects what is there.
-  const offset = await waitFor<Point2>(shim, `(() => { const r = ${FRAME_ELEMENT}?.getBoundingClientRect(); return r ? { x: r.x, y: r.y } : null; })()`, 'the drawing editor');
+  const offset = await waitFor<Point2>(shim, `(() => { const r = ${OPEN_EDITOR}?.getBoundingClientRect(); return r ? { x: r.x, y: r.y } : null; })()`, 'the drawing editor');
   const origin = view.toScreen({ x: 0, y: 0 });
   const n = (value: number) => Number(value.toFixed(3));
   return `1 mm is ${n(view.scale)} px. A point at X, Y mm is on screen at x = ${n(origin.x + offset.x)} + ${n(view.scale)} * X, y = ${n(origin.y + offset.y)} - ${n(view.scale)} * Y.`;
@@ -361,7 +357,7 @@ function asValues(value: unknown, name: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-const TAB = { type: 'string', description: 'Drawing tab name (default: the active tab)' };
+export const TAB = { type: 'string', description: 'Drawing tab name (default: the active tab)' };
 const TAKE_OVER = { type: 'boolean', description: 'Close the drawing in the window that has it open now. Only if the user agrees.' };
 
 export function makeDrawingTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] {

@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { findParam, type Param } from '../src/page';
 import { isFreeTab, parseShortcut } from '../src/shim';
 import { describeBody, describeBox } from '../src/tools/analysis';
-import { asArea, describeSheet, emptyFields, hasConfiguration, matchProperties, misplaced, projection, readableConfiguration, type Sheet } from '../src/tools/drawings';
+import { asArea, describeSheet, emptyFields, hasConfiguration, isPartMarker, matchProperties, misplaced, projection, readableConfiguration, type Sheet } from '../src/tools/drawings';
 
 const note = (contents: string, x: number, y: number) => ({ type: 'Onshape::Note', note: { contents, isDangling: false, boundingBoxPoints: { min: { x, y }, max: { x: x + 10, y: y + 3 } } } });
 const dimension = (value: string, isDangling: boolean) => ({ type: 'Onshape::Dimension::PointToPoint', pointToPointDimension: { displayedValue: value, isDangling, boundingBoxPoints: { min: { x: 10, y: 20 }, max: { x: 30, y: 40 } } } });
@@ -109,4 +109,13 @@ test('an area must lie on the sheet', () => {
   expect(asArea(undefined, a3)).toBeUndefined();
   expect(asArea([340, 5, 80, 30], a3)).toEqual({ x: 340, y: 5, width: 80, height: 30 });
   for (const bad of [[400, 0, 50, 50], [0, 0, 1, 1], [0, 0, 10], 'x', [-1, 0, 10, 10]]) expect(() => asArea(bad, a3)).toThrow();
+});
+
+test('an assembly from another document is not taken for a part', () => {
+  const tab = '0123456789abcdef01234567';
+  const version = '89abcdef0123456789abcdef';
+  expect(isPartMarker(`versionStyle-${tab}-false-default`)).toBe(false);
+  expect(isPartMarker(`versionStyle-${tab}-${version}-false-default`)).toBe(false);
+  expect(isPartMarker(`versionStyle-${tab}-JLD-false-Hoogte_3D70_2Bmm`)).toBe(true);
+  expect(isPartMarker(`versionStyle-${tab}-${version}-JLD-false-default`)).toBe(true);
 });

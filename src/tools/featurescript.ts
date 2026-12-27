@@ -82,7 +82,8 @@ async function completeDialog(shim: Shim, params: Record<string, unknown>): Prom
   await waitFor(shim, `!!${DIALOG}`, 'the feature dialog');
   await sleep(500);
   try {
-    await setParams(shim, DIALOG, params);
+    const gone = await setParams(shim, DIALOG, params);
+    if (gone.length > 0) throw new OnshapeError('validation', `With these values the feature has no field ${gone.join(', ')}. Nothing was changed.`);
     const name = (await shim.evaluate<string>(`${DIALOG}.querySelector('.ns-dialog-title').textContent.trim()`)) ?? '';
     const final = await readParams(shim, DIALOG);
     await clickElement(shim, `${DIALOG}.querySelector('.button-ok')`, 'the OK button');

@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
-import { browserArgs, browserEnv, DOCUMENTS_URL, findSystemBrowser, prepareProfile, profileDir } from './browser';
+import { WINDOW_SIZE, browserArgs, browserEnv, DOCUMENTS_URL, findSystemBrowser, prepareProfile, profileDir } from './browser';
 
 const DEFAULT_PORT = 9222;
 const AUTO_LAUNCH_MIN_PORT = 9333;
@@ -366,30 +366,41 @@ async function ownTab(port: number, tabs: TabInfo[]): Promise<TabInfo> {
   return claiming;
 }
 
+/** A new window, not a new tab: Chromium slows down every tab that is behind another one, up to a second per timer. */
+async function openWindow(port: number): Promise<TabInfo> {
+  const version = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(10_000) })).json() as { webSocketDebuggerUrl: string };
+  const target = await cdpCommand<{ targetId: string }>(version.webSocketDebuggerUrl, 'Target.createTarget', { url: DOCUMENTS_URL, newWindow: true, width: WINDOW_SIZE.width, height: WINDOW_SIZE.height }, 10_000);
+  const created = (await listTabs(port)).find((t) => t.id === target?.targetId);
+  if (!created) throw new OnshapeError('network', 'Could not open a new browser window');
+  return created;
+}
+
 async function claimTab(port: number, tabs: TabInfo[]): Promise<TabInfo> {
   const mine = `${TAB_OWNER}${process.pid}`;
+  const behind: TabInfo[] = [];
   for (const tab of tabs.filter((t) => t.url.startsWith('https://cad.onshape.com/'))) {
-    const owner = await cdpEvaluate<string>(tab.webSocketDebuggerUrl, 'window.name', 10_000).catch(() => undefined);
-    if (owner === undefined || !isFreeTab(owner, chromiumSpawned && ownTabId === null, isRunning)) continue;
+    const state = await cdpEvaluate<{ owner: string; visible: boolean }>(tab.webSocketDebuggerUrl, `({ owner: window.name, visible: document.visibilityState === 'visible' })`, 10_000).catch(() => undefined);
+    if (!state || !isFreeTab(state.owner, chromiumSpawned && ownTabId === null, isRunning)) continue;
+    if (!state.visible) { behind.push(tab); continue; }
     await cdpEvaluate(tab.webSocketDebuggerUrl, `window.name = ${JSON.stringify(mine)}`, 10_000);
     await sleep(300); // Another server that starts at the same moment may have picked this tab too: the last one keeps it.
     if ((await cdpEvaluate<string>(tab.webSocketDebuggerUrl, 'window.name', 10_000)) !== mine) continue;
     ownTabId = tab.id;
     return tab;
   }
-  const res = await fetch(`http://127.0.0.1:${port}/json/new?${DOCUMENTS_URL}`, { method: 'PUT', signal: AbortSignal.timeout(10_000) });
-  if (!res.ok) throw new OnshapeError('network', `Could not open a new browser tab (HTTP ${res.status})`);
-  const created = await res.json() as TabInfo;
+  const created = await openWindow(port);
   for (let attempt = 0; attempt < 40; attempt++) {
     await sleep(500);
     // Naming the blank page that comes first would be lost when Onshape loads.
     const named = await cdpEvaluate<boolean>(created.webSocketDebuggerUrl, `location.origin === 'https://cad.onshape.com' && document.readyState !== 'loading' && !!(window.name = ${JSON.stringify(mine)})`, 10_000).catch(() => false);
     if (named) {
       ownTabId = created.id;
+      // Left behind by servers that stopped. Closing them also releases the drawings they had open.
+      await Promise.all(behind.map((t) => fetch(`http://127.0.0.1:${port}/json/close/${t.id}`, { signal: AbortSignal.timeout(10_000) }).catch(() => undefined)));
       return (await listTabs(port)).find((t) => t.id === created.id) ?? created;
     }
   }
-  throw new OnshapeError('timeout', 'Onshape did not load in a new browser tab');
+  throw new OnshapeError('timeout', 'Onshape did not load in a new browser window');
 }
 
 async function resolveTab(): Promise<TabInfo> {

@@ -28,7 +28,7 @@ Prefer FeatureScript: read_feature_studio for the version lines, write_feature_s
 To change sizes, use edit_custom_feature. For names, part numbers and materials, also per configuration: get_properties and set_properties, never by hand.
 After changing code, open the Part Studio and call get_featurescript_notices: writing only checks the code itself.
 For drawings: get_drawing reads the sheets, set_drawing_properties fills in title blocks, set_drawing_configuration changes what a sheet shows, zoom_drawing gets close enough to click small things.
-Never click dimensions or balloons into a drawing: get_drawing_view gives the positions in a view, add_dimensions places all dimensions of a sheet in one call, add_balloons numbers the parts from the parts list, and remove_broken_annotations clears what lost its reference. Use use_mouse and use_keyboard only for what no tool covers, and check the result.
+Never click dimensions or balloons into a drawing: get_drawing_view gives the positions in a view, add_dimensions places all dimensions of a sheet in one call, add_balloons numbers the parts from the parts list, and remove_broken_annotations clears what lost its reference. Use do_steps only for what no tool covers: put all clicks and keys you can foresee in one call, with a screenshot at the end. It waits for Onshape after every step, so never sleep in between.
 Take a screenshot only to check shape or placement. Only change documents the user asked you to change.
 If Onshape is signed out, ask the user to run "bun run login" in the server's folder. Never ask for their password.`;
 
@@ -65,7 +65,7 @@ export function selectTools(tools: ToolSpec[], raw: string | undefined): ToolSpe
 
 /** Drop the screenshot most tools attach, unless a screenshot was what the caller asked for. */
 export function withoutExtraImages(name: string, content: ContentBlock[], mode: string | undefined): ContentBlock[] {
-  if (mode !== 'on-request' || name === 'take_screenshot') return content;
+  if (mode !== 'on-request' || ['take_screenshot', 'do_steps'].includes(name)) return content;
   return content.filter((b) => b.type !== 'image');
 }
 
@@ -114,7 +114,7 @@ export async function executeTool(
   try {
     const result = await spec.handler(args);
     if (typeof result === 'string') return { content: [{ type: 'text', text: result }] };
-    return { content: withoutExtraImages(name, result.content, process.env.ONSHAPE_AUTOMATION_IMAGES) };
+    return { ...result, content: withoutExtraImages(name, result.content, process.env.ONSHAPE_AUTOMATION_IMAGES) };
   } catch (e) {
     const info = formatForClient(e);
     const text = `Error: ${info.error}${info.suggestion ? `\n\nSuggestion: ${info.suggestion}` : ''}${info.kind ? `\n(kind: ${info.kind})` : ''}`;

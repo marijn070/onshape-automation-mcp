@@ -13,5 +13,5 @@ export interface ToolSpec {
   name: string;
   description: string;
   inputSchema: Record<string, any>;
-  handler: (args: any) => Promise<{ content: ContentBlock[] } | string>;
+  handler: (args: any) => Promise<{ content: ContentBlock[]; isError?: boolean } | string>;
 }

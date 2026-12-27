@@ -526,6 +526,55 @@ export async function v14<T = unknown>(path: string, opts: V14Options = {}): Pro
   return { status, body };
 }
 
+/** What the page and the server are saying to each other. */
+export interface Traffic {
+  /** When something last came in or went out. */
+  last: () => number;
+  /** Since when a question to the server has had no answer. */
+  unansweredSince: () => number | undefined;
+  stop: () => void;
+}
+
+/** Sockets send tiny messages all the time to stay open. */
+const HEARTBEAT_BYTES = 64;
+/** After loading a tab the page reports how long that took, in several timestamps. The server does not answer. */
+export const isReport = (payload: string, binary: boolean) => ((binary ? Buffer.from(payload, 'base64').toString('latin1') : payload).match(/\d{4}-\d\d-\d\dT[\d:.]+Z/g)?.length ?? 0) > 1;
+const BACKGROUND_REQUEST = /\/notifications\/|telemetry|\/collect\?|\/thumbnails\//;
+
+export async function watchTraffic(): Promise<Traffic> {
+  const tab = await resolveTab();
+  const ws = new WebSocket(tab.webSocketDebuggerUrl);
+  const requests = new Map<string, number>();
+  const sockets = new Map<string, { asked: number; answered: boolean }>();
+  let last = 0;
+  ws.onmessage = (ev) => {
+    const { method, params } = JSON.parse(String(ev.data));
+    const now = Date.now();
+    if (method === 'Network.requestWillBeSent' && !BACKGROUND_REQUEST.test(params.request.url)) { requests.set(params.requestId, now); last = now; }
+    if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') { if (requests.delete(params.requestId)) last = now; }
+    if (method === 'Network.webSocketClosed') sockets.delete(params.requestId);
+    if (!/^Network\.webSocketFrame(Sent|Received)$/.test(method ?? '') || params.response.payloadData.length <= HEARTBEAT_BYTES) return;
+    if (method === 'Network.webSocketFrameSent' && params.response.payloadData.length < 2_000 && isReport(params.response.payloadData, params.response.opcode === 2)) return;
+    last = now;
+    const socket = sockets.get(params.requestId);
+    if (method === 'Network.webSocketFrameReceived') { if (socket) socket.answered = true; }
+    else sockets.set(params.requestId, { asked: now, answered: false });
+  };
+  await new Promise<void>((resolve, reject) => {
+    ws.onopen = () => resolve();
+    ws.onerror = () => reject(new OnshapeError('network', 'CDP WebSocket connection could not be established'));
+  });
+  ws.send(JSON.stringify({ id: 1, method: 'Network.enable' }));
+  return {
+    last: () => last,
+    unansweredSince: () => {
+      const open = [...requests.values(), ...[...sockets.values()].filter((s) => !s.answered).map((s) => s.asked)];
+      return open.length > 0 ? Math.min(...open) : undefined;
+    },
+    stop: () => ws.close(),
+  };
+}
+
 export interface ScreenshotResult { base64: string; width: number; height: number }
 
 /** Send one CDP command to the resolved Onshape tab. */

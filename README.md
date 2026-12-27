@@ -129,7 +129,7 @@ These tools only use the visible interface, not Onshape's internal API. They can
 | `get_properties` | Name, part number, description and material of all parts or an assembly, in every configuration |
 | `set_properties` | Fill in those values per configuration in one call, and read them back |
 | `set_drawing_configuration` | Change the configuration of a part or assembly on a sheet and report dimensions that broke |
-| `use_mouse`, `use_keyboard` | Anything else, by button label or position |
+| `do_steps` | Anything else: a list of clicks, keys and text in one call, by button label or position. Waits after every step until Onshape is done and stops at the first step that fails |
 
 Reading, setting properties and placing dimensions and balloons use the same internal addresses as the Onshape web app, from inside the signed-in page. Onshape [does not count](https://onshape-public.github.io/docs/auth/limits/) calls from its own signed-in web pages towards the yearly API limit.
 
@@ -141,11 +141,11 @@ Each server process works in a window of its own in the shared background browse
 
 ## Choosing tools
 
-Every tool description takes up space in the AI client. This selection is about 16,000 characters instead of 137,000:
+Every tool description takes up space in the AI client. This selection is about 17,000 characters instead of 139,000:
 
 ```bash
 ONSHAPE_AUTOMATION_IMAGES=on-request
-ONSHAPE_AUTOMATION_TOOLS=open_page,list_documents,create_document,find_part_studios,create_feature_studio,read_feature_studio,write_feature_studio,get_featurescript_notices,insert_custom_feature,edit_custom_feature,get_features,get_parts,get_bounding_box,get_body_details,get_variables,set_variable,delete_feature,get_drawing,set_drawing_properties,open_drawing_sheet,zoom_drawing,set_drawing_configuration,get_drawing_view,add_dimensions,add_balloons,remove_broken_annotations,get_properties,set_properties,use_mouse,use_keyboard,take_screenshot
+ONSHAPE_AUTOMATION_TOOLS=open_page,list_documents,create_document,find_part_studios,create_feature_studio,read_feature_studio,write_feature_studio,get_featurescript_notices,insert_custom_feature,edit_custom_feature,get_features,get_parts,get_bounding_box,get_body_details,get_variables,set_variable,delete_feature,get_drawing,set_drawing_properties,open_drawing_sheet,zoom_drawing,set_drawing_configuration,get_drawing_view,add_dimensions,add_balloons,remove_broken_annotations,get_properties,set_properties,do_steps,take_screenshot
 ```
 
 ## Recording an interaction trace

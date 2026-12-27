@@ -181,7 +181,7 @@ async function openDrawing(shim: Shim, tab: Tab, takeOver: boolean): Promise<Ui>
 
 /** The update button is only enabled when the models changed after the drawing. Hidden toolbars hold copies of it. */
 const outdatedNote = async (frame: Ui) => ((await frame.evaluate<boolean>(`[...document.querySelectorAll('[data-object-name="button_ID_OSUPDATE"]')].some((b) => b.getBoundingClientRect().width > 0 && !b.classList.contains('disabled'))`))
-  ? '\nThe models changed since this drawing was updated. To update it: use_mouse, click, label "Update from this workspace".' : '');
+  ? '\nThe models changed since this drawing was updated. To update it: do_steps, click "Update from this workspace".' : '');
 
 async function openSheet(frame: Ui, name: string): Promise<void> {
   const names = (await frame.evaluate<string[]>(`${SHEET_ROWS}.map(${SHEET_NAME})`)) ?? [];
@@ -411,7 +411,7 @@ export function makeDrawingTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] {
     },
     {
       name: 'zoom_drawing',
-      description: 'Zoom in on part of a sheet, or show the whole sheet again. Returns how to turn mm on the sheet into positions for use_mouse.',
+      description: 'Zoom in on part of a sheet, or show the whole sheet again. Returns how to turn mm on the sheet into positions for do_steps.',
       inputSchema: {
         type: 'object',
         properties: { tab: TAB, sheet: { type: 'string', description: 'Default: the sheet that is showing' }, area: { type: 'array', items: { type: 'number' }, description: '[x, y, width, height] in mm, x and y being the bottom left corner. Leave out for the whole sheet.' }, takeOver: TAKE_OVER },

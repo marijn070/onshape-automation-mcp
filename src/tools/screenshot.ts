@@ -3,6 +3,7 @@ import { OnshapeError } from '../errors';
 import { asNumber, asString } from '../validate';
 import type { ScheduleFn } from '../rateLimiter';
 import type { ToolSpec } from '../toolTypes';
+import { openEditor } from '../page';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -38,7 +39,7 @@ function keyDispatch(code: string, key: string): string {
   return `document.dispatchEvent(new KeyboardEvent('keydown', { code: '${code}', key: '${key}', shiftKey: true, bubbles: true, cancelable: true })); document.dispatchEvent(new KeyboardEvent('keyup', { code: '${code}', key: '${key}', shiftKey: true, bubbles: true, cancelable: true }));`;
 }
 
-function asRegion(value: unknown): { x: number; y: number; width: number; height: number } | undefined {
+export function asRegion(value: unknown): { x: number; y: number; width: number; height: number } | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length !== 4) throw new OnshapeError('validation', 'region must be [x, y, width, height]');
   const [x, y, width, height] = value.map((v, i) => asNumber(v, `region[${i}]`, { min: i < 2 ? 0 : 1, max: 4_000 })) as [number, number, number, number];
@@ -73,7 +74,7 @@ export function makeScreenshotTools(schedule: ScheduleFn): ToolSpec[] {
         const waitMs = args.waitMs != null ? asNumber(args.waitMs, 'waitMs', { positive: true, max: 60000 }) : 3000;
 
         // The camera shortcuts mean something else in a drawing.
-        const drawing = await shim.evaluate<boolean>(`[...document.querySelectorAll('iframe')].some((f) => /drawing[^/]*\\.onshape\\.com/.test(f.src) && f.getBoundingClientRect().width > 0)`);
+        const drawing = !!(await openEditor(shim));
         const view = drawing ? 'current' : requested;
         const hotkey = HOTKEY_VIEWS[view];
         if (view === 'current') {

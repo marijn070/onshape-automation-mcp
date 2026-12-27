@@ -1,9 +1,10 @@
 import { afterAll, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { browserArgs, browserEnv, prepareProfile } from '../src/browser';
-import { formatNotices, parseDocumentUrl, type Notice } from '../src/tools/featurescript';
+import { browserArgs, browserEnv, linkOnePassword, prepareProfile } from '../src/browser';
+import { parseDocumentUrl } from '../src/page';
+import { formatNotices, type Notice } from '../src/tools/featurescript';
 
 const dir = mkdtempSync(join(tmpdir(), 'onshape-profile-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -38,4 +39,21 @@ test('only the background browser is headless', () => {
 test.if(process.platform === 'linux')('a minimal environment still reaches the keyring', () => {
   expect(browserEnv({}, 1000).DBUS_SESSION_BUS_ADDRESS).toBe('unix:path=/run/user/1000/bus');
   expect(browserEnv({ DBUS_SESSION_BUS_ADDRESS: 'x' }, 1000).DBUS_SESSION_BUS_ADDRESS).toBe('x');
+});
+
+test('the sign-in window allows extensions, the background browser does not', () => {
+  expect(browserArgs(9333, '/p', 'login')).not.toContain('--disable-extensions');
+  expect(browserArgs(9333, '/p', 'background')).toContain('--disable-extensions');
+});
+test('1Password is linked into the profile once, and only when it is installed', () => {
+  const root = mkdtempSync(join(tmpdir(), 'onshape-1p-'));
+  const profile = join(root, 'profile');
+  expect(linkOnePassword(profile, root)).toEqual({ app: false, extension: false });
+  const hosts = join(root, 'chromium', 'NativeMessagingHosts');
+  mkdirSync(hosts, { recursive: true });
+  writeFileSync(join(hosts, 'com.1password.1password.json'), '{"name":"x"}');
+  linkOnePassword(profile, root);
+  expect(linkOnePassword(profile, root)).toEqual({ app: true, extension: false });
+  expect(readFileSync(join(profile, 'NativeMessagingHosts', 'com.1password.1password.json'), 'utf8')).toBe('{"name":"x"}');
+  rmSync(root, { recursive: true });
 });

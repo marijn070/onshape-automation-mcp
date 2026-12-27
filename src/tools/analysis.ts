@@ -1,7 +1,8 @@
 import { OnshapeError } from '../errors';
-import type { Shim } from '../shim';
 import type { ScheduleFn } from '../rateLimiter';
 import type { ToolSpec } from '../toolTypes';
+import { asString } from '../validate';
+import { findTab, pageApi, type Shim, type Tab } from '../page';
 
 /**
  * Browser-native analysis tools — the feature/parts tree is read directly from the
@@ -15,6 +16,37 @@ function parseJson(text: string, what: string): any {
   } catch {
     throw new OnshapeError('api', `${what}: in-page extraction returned non-JSON (first 200 chars): ${String(text).slice(0, 200)}`);
   }
+}
+
+const TAB = { type: 'string', description: 'Part Studio tab name (default: the active tab)' };
+const PART = { type: 'string', description: 'Only parts whose name contains this' };
+
+interface Part { name: string; partId: string; bodyType: string }
+interface Body { volume?: number[]; periphery?: number[]; mass?: number[]; centroid?: number[]; hasMass?: boolean }
+export interface Box { lowX: number; lowY: number; lowZ: number; highX: number; highY: number; highZ: number }
+
+/** Onshape answers in metres. */
+const mm = (metres: number) => String(Number((metres * 1_000).toFixed(2)) + 0);
+
+export function describeBox(name: string, b: Box): string {
+  return `${name}: ${mm(b.highX - b.lowX)} x ${mm(b.highY - b.lowY)} x ${mm(b.highZ - b.lowZ)} mm (X ${mm(b.lowX)} to ${mm(b.highX)}, Y ${mm(b.lowY)} to ${mm(b.highY)}, Z ${mm(b.lowZ)} to ${mm(b.highZ)})`;
+}
+
+export function describeBody(part: Part, body: Body | undefined): string {
+  if (!body) return `${part.name} (${part.bodyType}): no measurements`;
+  // Without a material Onshape reports a mass and centre of zero.
+  const mass = body.hasMass && body.mass ? `${Number(body.mass[0]!.toPrecision(4))} kg, centre of mass ${(body.centroid ?? []).slice(0, 3).map(mm).join(', ')} mm` : 'unknown, no material set';
+  return `${part.name} (${part.bodyType}): volume ${Number(((body.volume?.[0] ?? 0) * 1e6).toPrecision(5))} cm3, surface ${Number(((body.periphery?.[0] ?? 0) * 1e4).toPrecision(5))} cm2, mass ${mass}`;
+}
+
+async function readParts(shim: Shim, args: Record<string, unknown>): Promise<{ tab: Tab; parts: Part[] }> {
+  const { tab } = await findTab(shim, args.tab === undefined ? undefined : asString(args.tab, 'tab'));
+  if (tab.elementType !== 'PARTSTUDIO') throw new OnshapeError('validation', `"${tab.name}" is not a Part Studio.`);
+  const all = await pageApi<Part[]>(shim, `/api/parts/${tab.path}`);
+  const needle = args.partName === undefined ? '' : asString(args.partName, 'partName').toLowerCase();
+  const parts = all.filter((p) => p.name.toLowerCase().includes(needle));
+  if (parts.length === 0) throw new OnshapeError('validation', `No matching parts. Parts: ${all.map((p) => p.name).join(', ') || 'none'}`);
+  return { tab, parts };
 }
 
 export function makeAnalysisTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] {
@@ -71,160 +103,27 @@ export function makeAnalysisTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] 
         }, { kind: 'read' });
       },
     },
-
     {
       name: 'get_body_details',
-      description: 'Get body/part-level details for the active Part Studio view (browser-driven). Returns part names+ids, feature-tree summary (counts/visibility) and viewport canvas state. NOTE: the DOM does NOT expose face/edge geometry, body bounding box, volume/mass, or camera/view state — those are reported as unavailable, not invented. Uses the currently open tab.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          partName: {
-            type: 'string',
-            description: 'Optional case-insensitive substring filter to narrow the report to matching part(s). Browser-driven and limitation-aware: geometry details are not available.',
-          },
-        },
-      },
-      handler: async (args) => {
-        return schedule(async () => {
-          const raw = await shim.evaluate<string>(`(() => {
-            // Same feature/parts-tree split used by get_features / get_parts.
-            const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
-            const partsHeaderIndex = all.findIndex((el) => /^Parts/.test((el.textContent || '').trim()));
-            const scoped = partsHeaderIndex === -1 ? all : all.slice(0, partsHeaderIndex);
-            const features = [];
-            for (const el of scoped) {
-              const id = el.dataset.id;
-              if (!id || id.endsWith('_node_id')) continue;
-              const name = (el.querySelector('.os-list-item-name')?.textContent || '').trim() || (el.textContent || '').trim().slice(0, 80);
-              if (!name || /^Parts/.test(name)) continue;
-              features.push({ id, name, hidden: el.classList.contains('ns-list-item-hidden') });
-            }
-            const parts = [];
-            if (partsHeaderIndex !== -1) {
-              for (const el of all.slice(partsHeaderIndex + 1)) {
-                const id = el.dataset.id;
-                const name = (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim();
-                if (id && name) parts.push({ id, name });
-              }
-            }
-            const canvas = document.querySelector('canvas');
-            const canvasInfo = canvas ? { present: true, width: canvas.width, height: canvas.height } : { present: false };
-            return JSON.stringify({ features, parts, canvas: canvasInfo });
-          })()`);
-          const res = parseJson(String(raw), 'get_body_details') as {
-            features: Array<{ id: string; name: string; hidden: boolean }>;
-            parts: Array<{ id: string; name: string }>;
-            canvas: { present: boolean; width?: number; height?: number };
-          };
-          const partName = typeof args?.partName === 'string' ? args.partName.trim() : '';
-          const needle = partName.toLowerCase();
-          const selected = partName
-            ? res.parts.filter((p) => p.name.toLowerCase().includes(needle))
-            : res.parts;
-          const visible = res.features.filter((f) => !f.hidden).length;
-          const hidden = res.features.length - visible;
-          const lines: string[] = [];
-          lines.push('Body details — active Part Studio view (browser-driven)');
-          if (partName) {
-            if (selected.length === 0) {
-              lines.push(`Requested part "${partName}": NO MATCH (parts present: ${res.parts.map((p) => p.name).join(', ') || 'none'})`);
-            } else {
-              lines.push(`Requested part "${partName}" — ${selected.length} match(es):`);
-            }
-          } else {
-            lines.push(`Parts (${selected.length}):`);
-          }
-          for (const p of selected) lines.push(`- ${p.id} | ${p.name}`);
-          if (selected.length === 0 && !partName) lines.push('(none found)');
-          lines.push(`Features (${res.features.length} total, ${hidden} hidden, ${visible} visible) — feature type and suppressed flag NOT shown in the tree`);
-          if (res.canvas.present) lines.push(`Viewport canvas: present (${res.canvas.width}x${res.canvas.height})`);
-          else lines.push('Viewport canvas: NOT FOUND in DOM');
-          lines.push('NOT available via the DOM (not reported as real values): face counts / edge lists / body bounding box / volume / mass / camera or view state / thumbnails / per-part feature association.');
-          return lines.join('\n');
-        }, { kind: 'read' });
-      },
+      description: 'Get volume, surface area and mass of each part in a Part Studio, in its default configuration.',
+      inputSchema: { type: 'object', properties: { tab: TAB, partName: PART } },
+      handler: async (args) => schedule(async () => {
+        const { tab, parts } = await readParts(shim, args);
+        const { bodies } = await pageApi<{ bodies: Record<string, Body> }>(shim, `/api/partstudios/${tab.path}/massproperties?massAsGroup=false`);
+        return [`Parts of "${tab.name}", default configuration (${parts.length}):`, ...parts.map((p) => describeBody(p, bodies[p.partId]))].join('\n');
+      }),
     },
     {
       name: 'get_bounding_box',
-      description: 'Get bounding-box information for the active Part Studio view (browser-driven). NOTE: the browser DOM does NOT expose a 3D bounding box (no face/geometry/body data via CDP) — the 3D box is reported as NOT AVAILABLE, not invented. Best-effort: viewport canvas presence/size, any explicit dimensions readouts visible in the UI, and feature-tree summary. Uses the currently open tab.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          partName: {
-            type: 'string',
-            description: 'Optional case-insensitive substring filter to narrow the report to matching part(s). Browser-driven and limitation-aware: the 3D bounding box is NOT available via the DOM.',
-          },
-        },
-      },
-      handler: async (args) => {
-        return schedule(async () => {
-          const raw = await shim.evaluate<string>(`(() => {
-            const canvas = document.querySelector('canvas');
-            const canvasInfo = canvas ? { present: true, width: canvas.width, height: canvas.height } : { present: false };
-            // Explicit readout attempts (best-effort): any visible text/element that looks like a dimensions readout.
-            const seen = new Set();
-            const readouts = [];
-            const needleRe = /(\\d+(?:\\.\\d+)?\\s*(?:mm|cm|m|in|inch|ft|deg|degrees)|bounding|dimensions?|volume|mass)/i;
-            for (const el of document.querySelectorAll('[class*="dimension"], [class*="measure"], [class*="readout"], [class*="bbox"], [class*="box"], [data-automation*="dim"], [data-automation*="meas"], [data-automation*="box"]')) {
-              const t = (el.textContent || '').trim();
-              if (t && needleRe.test(t) && !seen.has(t)) { seen.add(t); readouts.push(t.slice(0, 200)); }
-            }
-            // Feature tree quick summary — feature count/visibility is readable, not geometry.
-            const all = [...document.querySelectorAll('div.os-list-item[data-id]')];
-            const partsHeaderIndex = all.findIndex((el) => /^Parts/.test((el.textContent || '').trim()));
-            const scoped = partsHeaderIndex === -1 ? all : all.slice(0, partsHeaderIndex);
-            const features = [];
-            for (const el of scoped) {
-              const id = el.dataset.id;
-              if (!id || id.endsWith('_node_id')) continue;
-              const name = (el.querySelector('.os-list-item-name')?.textContent || '').trim() || (el.textContent || '').trim().slice(0, 80);
-              if (!name || /^Parts/.test(name)) continue;
-              features.push({ id, name, hidden: el.classList.contains('ns-list-item-hidden') });
-            }
-            const parts = [];
-            if (partsHeaderIndex !== -1) {
-              for (const el of all.slice(partsHeaderIndex + 1)) {
-                const id = el.dataset.id;
-                const name = (el.querySelector('.os-list-item-name')?.textContent || el.textContent || '').trim();
-                if (id && name) parts.push({ id, name });
-              }
-            }
-            return JSON.stringify({ canvas: canvasInfo, readouts, features, parts });
-          })()`);
-          const res = parseJson(String(raw), 'get_bounding_box') as {
-            canvas: { present: boolean; width?: number; height?: number };
-            readouts: string[];
-            features: Array<{ id: string; name: string; hidden: boolean }>;
-            parts: Array<{ id: string; name: string }>;
-          };
-          const partName = typeof args?.partName === 'string' ? args.partName.trim() : '';
-          const needle = partName.toLowerCase();
-          const selected = partName ? res.parts.filter((p) => p.name.toLowerCase().includes(needle)) : res.parts;
-          const lines: string[] = [];
-          lines.push('Bounding box — active Part Studio view (browser-driven)');
-          if (partName) {
-            if (selected.length === 0) {
-              lines.push(`Requested part "${partName}": NO MATCH (parts present: ${res.parts.map((p) => p.name).join(', ') || 'none'})`);
-            } else {
-              lines.push(`Requested part "${partName}" — ${selected.length} match(es):`);
-            }
-          } else {
-            lines.push(`Parts (${selected.length}):`);
-          }
-          for (const p of selected) lines.push(`- ${p.id} | ${p.name}`);
-          lines.push(`Features: ${res.features.length} (${res.features.filter((f) => !f.hidden).length} visible, ${res.features.filter((f) => f.hidden).length} hidden)`);
-          if (res.canvas.present) lines.push(`Viewport canvas: present (${res.canvas.width}x${res.canvas.height})`);
-          else lines.push('Viewport canvas: NOT FOUND in DOM');
-          if (res.readouts.length > 0) {
-            lines.push('Visible dimensions/readouts (best-effort DOM scan, NOT a verified bounding box):');
-            for (const r of res.readouts) lines.push(`- ${r}`);
-          } else {
-            lines.push('Explicit dimensions readouts: none found in DOM');
-          }
-          lines.push('3D bounding box: NOT AVAILABLE via the DOM (no face/geometry/body data via CDP) — not reported as a real value.');
-          return lines.join('\n');
-        }, { kind: 'read' });
-      },
+      description: 'Get the outer size and position in mm of a Part Studio and of each part in it, in its default configuration.',
+      inputSchema: { type: 'object', properties: { tab: TAB, partName: PART } },
+      handler: async (args) => schedule(async () => {
+        const { tab, parts } = await readParts(shim, args);
+        const lines = [`Sizes in "${tab.name}", default configuration:`];
+        if (args.partName === undefined) lines.push(describeBox('Everything together', await pageApi<Box>(shim, `/api/partstudios/${tab.path}/boundingboxes`)));
+        lines.push(...await Promise.all(parts.map(async (p) => describeBox(p.name, await pageApi<Box>(shim, `/api/parts/${tab.path}/partid/${encodeURIComponent(p.partId)}/boundingboxes`)))));
+        return lines.join('\n');
+      }),
     },
   ];
 }

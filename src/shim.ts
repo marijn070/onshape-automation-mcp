@@ -343,6 +343,55 @@ async function ensureSession(): Promise<number> {
   return port;
 }
 
+const TAB_OWNER = 'onshape-mcp-';
+let ownTabId: string | null = null;
+let claiming: Promise<TabInfo> | null = null;
+
+/** Whether this process may take a tab, given its window.name. A tab without an owner can belong to anyone, or still be loading. */
+export function isFreeTab(owner: string, launchedHere: boolean, isRunning: (pid: number) => boolean): boolean {
+  if (owner.startsWith(TAB_OWNER)) return !isRunning(Number(owner.slice(TAB_OWNER.length)));
+  return owner === '' && launchedHere;
+}
+
+function isRunning(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+/** Every server process works in a tab of its own, so two AI sessions cannot change each other's document. */
+async function ownTab(port: number, tabs: TabInfo[]): Promise<TabInfo> {
+  const known = tabs.find((t) => t.id === ownTabId);
+  if (known) return known;
+  claiming ??= claimTab(port, tabs).finally(() => { claiming = null; });
+  return claiming;
+}
+
+async function claimTab(port: number, tabs: TabInfo[]): Promise<TabInfo> {
+  const mine = `${TAB_OWNER}${process.pid}`;
+  for (const tab of tabs.filter((t) => t.url.startsWith('https://cad.onshape.com/'))) {
+    const owner = await cdpEvaluate<string>(tab.webSocketDebuggerUrl, 'window.name', 10_000).catch(() => undefined);
+    if (owner === undefined || !isFreeTab(owner, chromiumSpawned && ownTabId === null, isRunning)) continue;
+    await cdpEvaluate(tab.webSocketDebuggerUrl, `window.name = ${JSON.stringify(mine)}`, 10_000);
+    await sleep(300); // Another server that starts at the same moment may have picked this tab too: the last one keeps it.
+    if ((await cdpEvaluate<string>(tab.webSocketDebuggerUrl, 'window.name', 10_000)) !== mine) continue;
+    ownTabId = tab.id;
+    return tab;
+  }
+  const res = await fetch(`http://127.0.0.1:${port}/json/new?${DOCUMENTS_URL}`, { method: 'PUT', signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) throw new OnshapeError('network', `Could not open a new browser tab (HTTP ${res.status})`);
+  const created = await res.json() as TabInfo;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    await sleep(500);
+    // Naming the blank page that comes first would be lost when Onshape loads.
+    const named = await cdpEvaluate<boolean>(created.webSocketDebuggerUrl, `location.origin === 'https://cad.onshape.com' && document.readyState !== 'loading' && !!(window.name = ${JSON.stringify(mine)})`, 10_000).catch(() => false);
+    if (named) {
+      ownTabId = created.id;
+      return (await listTabs(port)).find((t) => t.id === created.id) ?? created;
+    }
+  }
+  throw new OnshapeError('timeout', 'Onshape did not load in a new browser tab');
+}
+
 async function resolveTab(): Promise<TabInfo> {
   const port = await ensureSession();
   const tabs = await listTabs(port);
@@ -353,7 +402,7 @@ async function resolveTab(): Promise<TabInfo> {
       'Set ONSHAPE_AUTOMATION_TAB to a tab id from /json/list, or unset it to auto-detect.');
     return tab;
   }
-  const page = tabs.find((t) => t.url.includes('cad.onshape.com'));
+  const page = configuredPort() === null ? await ownTab(port, tabs) : tabs.find((t) => t.url.includes('cad.onshape.com'));
   if (!page) throw new OnshapeError('network', 'Call start_session — it opens the Onshape browser and a logged-in tab, or re-checks the current session.');
   return page;
 }
@@ -401,6 +450,46 @@ async function cdpEvaluate<T>(wsUrl: string, expression: string, timeoutMs: numb
 export async function evaluate<T = unknown>(expression: string, timeoutMs = 30_000): Promise<T | undefined> {
   const tab = await resolveTab();
   return cdpEvaluate<T>(tab.webSocketDebuggerUrl, expression, timeoutMs);
+}
+
+/** Run `expression` in a frame inside the page, such as the drawing editor. Undefined while that frame is not there. */
+export async function evaluateInFrame<T = unknown>(frameUrl: RegExp, expression: string, timeoutMs = 30_000): Promise<T | undefined> {
+  const tab = await resolveTab();
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(tab.webSocketDebuggerUrl);
+    const contexts = new Map<string, number>();
+    const timer = setTimeout(() => finish(() => reject(new OnshapeError('timeout', `CDP evaluation timed out after ${timeoutMs}ms`))), timeoutMs);
+    function finish(fn: () => void): void {
+      clearTimeout(timer);
+      ws.onmessage = null;
+      ws.onerror = null;
+      try { ws.close(); } catch { /* ignore */ }
+      fn();
+    }
+    const send = (id: number, method: string, params: Record<string, unknown> = {}) => ws.send(JSON.stringify({ id, method, params }));
+    ws.onopen = () => send(1, 'Runtime.enable');
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      // The frame was replaced between looking it up and using it.
+      if (msg.error && msg.id === 3) return finish(() => resolve(undefined));
+      if (msg.error) return finish(() => reject(new OnshapeError('network', `CDP error: ${msg.error.message}`)));
+      if (msg.method === 'Runtime.executionContextCreated') {
+        const { id, auxData } = msg.params.context;
+        if (auxData?.isDefault) contexts.set(auxData.frameId, id);
+      } else if (msg.id === 1) {
+        send(2, 'Page.getFrameTree');
+      } else if (msg.id === 2) {
+        const flatten = (node: any): any[] => [node.frame, ...(node.childFrames ?? []).flatMap(flatten)];
+        const frame = flatten(msg.result.frameTree).find((f) => frameUrl.test(f.url));
+        const contextId = frame && contexts.get(frame.id);
+        if (contextId === undefined) return finish(() => resolve(undefined));
+        send(3, 'Runtime.evaluate', { expression, contextId, awaitPromise: true, returnByValue: true });
+      } else if (msg.id === 3) {
+        finish(() => resolve(msg.result?.result?.value));
+      }
+    };
+    ws.onerror = () => finish(() => reject(new OnshapeError('network', 'CDP WebSocket connection could not be established')));
+  });
 }
 
 /** Same-origin v14 fetch executed inside the logged-in tab. */
@@ -457,9 +546,9 @@ async function cdpCommand<T = unknown>(wsUrl: string, method: string, params: Re
 }
 
 /** Take a PNG screenshot of the viewport via Page.captureScreenshot. Returns base64 + dimensions. */
-export async function captureScreenshot(): Promise<ScreenshotResult> {
+export async function captureScreenshot(region?: { x: number; y: number; width: number; height: number }): Promise<ScreenshotResult> {
   const tab = await resolveTab();
-  const result = await cdpCommand<{ data?: string }>(tab.webSocketDebuggerUrl, 'Page.captureScreenshot', { format: 'png' }, 30_000);
+  const result = await cdpCommand<{ data?: string }>(tab.webSocketDebuggerUrl, 'Page.captureScreenshot', { format: 'png', ...(region ? { clip: { ...region, scale: 1 } } : {}) }, 30_000);
   const data = result?.data;
   if (!data) throw new OnshapeError('network', 'Page.captureScreenshot returned no image data');
   // Parse PNG IHDR (bytes 16..24) — the CDP response carries no dimensions.
@@ -548,6 +637,44 @@ export async function pressKey(code: string, key: string, shiftKey = false): Pro
   await cdpCommand<unknown>(tab.webSocketDebuggerUrl, 'Input.dispatchKeyEvent', {
     type: 'keyUp', key, code, shiftKey, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
   }, 15_000);
+}
+
+const KEY_CODES: Record<string, number> = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46 };
+
+/** Split a shortcut such as "ctrl+shift+z" or "Escape" into what the browser needs to see. */
+export function parseShortcut(shortcut: string): { key: string; code: string; keyCode: number; modifiers: number } {
+  const parts = shortcut.split('+');
+  const name = parts.pop() ?? '';
+  const bits: Record<string, number> = { alt: 1, ctrl: 2, shift: 8 };
+  const modifiers = parts.reduce((sum, m) => {
+    const bit = bits[m.toLowerCase()];
+    if (!bit) throw new OnshapeError('validation', `Unknown modifier "${m}". Use ctrl, shift or alt.`);
+    return sum | bit;
+  }, 0);
+  const named = Object.keys(KEY_CODES).find((k) => k.toLowerCase() === name.toLowerCase());
+  if (named) return { key: named, code: named, keyCode: KEY_CODES[named]!, modifiers };
+  if (!/^[a-z0-9]$/i.test(name)) throw new OnshapeError('validation', `Unknown key "${name}". Use a letter, a digit or one of: ${Object.keys(KEY_CODES).join(', ')}`);
+  const upper = name.toUpperCase();
+  return { key: modifiers & 8 ? upper : name.toLowerCase(), code: /\d/.test(name) ? `Digit${name}` : `Key${upper}`, keyCode: upper.charCodeAt(0), modifiers };
+}
+
+export async function pressShortcut(shortcut: string): Promise<void> {
+  const { key, code, keyCode, modifiers } = parseShortcut(shortcut);
+  const tab = await resolveTab();
+  const text = key === 'Enter' ? '\r' : key.length === 1 && !(modifiers & 3) ? key : undefined;
+  const event = { key, code, modifiers, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode };
+  await cdpCommand(tab.webSocketDebuggerUrl, 'Input.dispatchKeyEvent', { ...event, type: text ? 'keyDown' : 'rawKeyDown', ...(text ? { text } : {}) }, 15_000);
+  await cdpCommand(tab.webSocketDebuggerUrl, 'Input.dispatchKeyEvent', { ...event, type: 'keyUp' }, 15_000);
+}
+
+/** Type text one key at a time, for editors that ignore inserted text, such as notes on a drawing. */
+export async function typeKeys(text: string): Promise<void> {
+  const tab = await resolveTab();
+  for (const char of text) {
+    const shared = { key: char === '\n' ? 'Enter' : char, windowsVirtualKeyCode: char === '\n' ? 13 : /[a-z0-9 ]/i.test(char) ? char.toUpperCase().charCodeAt(0) : 0 };
+    await cdpCommand(tab.webSocketDebuggerUrl, 'Input.dispatchKeyEvent', { ...shared, type: 'keyDown', text: char === '\n' ? '\r' : char }, 15_000);
+    await cdpCommand(tab.webSocketDebuggerUrl, 'Input.dispatchKeyEvent', { ...shared, type: 'keyUp' }, 15_000);
+  }
 }
 
 /** Clear an empty-at-end field by sending N real Backspace key events (proper key codes). */

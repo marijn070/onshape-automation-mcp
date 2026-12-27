@@ -81,7 +81,7 @@ export function makeDocumentsTools(shimAny: typeof shim, schedule: ScheduleFn): 
   return [
     {
       name: 'list_documents',
-      description: 'List Onshape documents for the authenticated user (via the app session, browser-driven). Returns name | id | modifiedAt | public | permission | defaultElementId.',
+      description: 'List the user\'s most recently changed documents: name | id | modified | public | permission | default tab. Open one with open_page and https://cad.onshape.com/documents/<id>.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -101,13 +101,12 @@ export function makeDocumentsTools(shimAny: typeof shim, schedule: ScheduleFn): 
     },
     {
       name: 'create_document',
-      description: "Create a new document in the user's Onshape account (via the app session, browser-driven, v14 API). SIDE EFFECT: this creates a real document in the user's account — run with care. Documents are created PUBLIC by default (matching the app's create flow: POST /api/v14/documents body { name, isPublic: true, ownerId, ownerType: 0 }). Pass `public: false` to create a private document instead. The endpoint is app-internal and undocumented, so errors are reported; a 2xx response is not claimed as proof of creation unless a name/id can be verified back out of it.",
+      description: 'Create a new, private document in the user\'s account. Only when the user asked for one.',
       inputSchema: {
         type: 'object',
         properties: {
           title: { type: 'string', description: 'Name of the new document to create (required, non-empty).' },
-          public: { type: 'boolean', description: 'Whether the document should be public/visible across the account (default true — public). Private when false.' },
-          description: { type: 'string', description: 'Deprecated: the app create flow does not send a description — this is accepted but ignored.' },
+          public: { type: 'boolean', description: 'Visible to everyone on the internet. Default false; only on explicit request.' },
         },
         required: ['title'],
       },
@@ -116,7 +115,7 @@ export function makeDocumentsTools(shimAny: typeof shim, schedule: ScheduleFn): 
         if (!title) throw new OnshapeError('validation', 'title must be a non-empty string');
         const rawPublic = args.public;
         let isPublic: boolean;
-        if (rawPublic === undefined || rawPublic === null) isPublic = true;
+        if (rawPublic === undefined || rawPublic === null) isPublic = false;
         else if (rawPublic === true || rawPublic === 'true' || rawPublic === 'yes') isPublic = true;
         else if (rawPublic === false || rawPublic === 'false' || rawPublic === 'no') isPublic = false;
         else throw new OnshapeError('validation', 'public must be a boolean (true = public, false = private)');
@@ -130,7 +129,7 @@ export function makeDocumentsTools(shimAny: typeof shim, schedule: ScheduleFn): 
             const raw = (res.raw ?? '').slice(0, 300);
             // Free-account restriction: private documents are not allowed.
             if (res.status === 409 || /free accounts only allow/i.test(raw)) {
-              throw new OnshapeError('validation', `create_document: private documents are not allowed on this account (HTTP ${res.status}: ${raw}).`, undefined, 'Free accounts only allow public documents. Retry with the default (public). Nothing was created — verify with list_documents, then pass public: true.');
+              throw new OnshapeError('validation', `create_document: private documents are not allowed on this account (HTTP ${res.status}: ${raw}).`, undefined, 'Free accounts only allow public documents. Ask the user before retrying with public: true, because anyone can then see it.');
             }
             throw new OnshapeError('api', `create_document: POST /api/v14/documents returned HTTP ${res.status}: ${raw}`, undefined, 'The v14 create-document endpoint is app-internal and may need a different request shape. Do NOT blindly retry — a 2xx response may still have created the document; verify with list_documents first.');
           }

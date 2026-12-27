@@ -32,30 +32,32 @@ const NOTCH_VIEWS: Record<string, { x: number; y: number }> = {
   'trimetric-top-left-front': { x: 1256, y: 188 },
 };
 
-const ALL_VIEWS = [...Object.keys(HOTKEY_VIEWS), ...Object.keys(NOTCH_VIEWS)];
+const ALL_VIEWS = ['current', ...Object.keys(HOTKEY_VIEWS), ...Object.keys(NOTCH_VIEWS)];
 
 function keyDispatch(code: string, key: string): string {
   return `document.dispatchEvent(new KeyboardEvent('keydown', { code: '${code}', key: '${key}', shiftKey: true, bubbles: true, cancelable: true })); document.dispatchEvent(new KeyboardEvent('keyup', { code: '${code}', key: '${key}', shiftKey: true, bubbles: true, cancelable: true }));`;
+}
+
+function asRegion(value: unknown): { x: number; y: number; width: number; height: number } | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length !== 4) throw new OnshapeError('validation', 'region must be [x, y, width, height]');
+  const [x, y, width, height] = value.map((v, i) => asNumber(v, `region[${i}]`, { min: i < 2 ? 0 : 1, max: 4_000 })) as [number, number, number, number];
+  return { x, y, width, height };
 }
 
 export function makeScreenshotTools(schedule: ScheduleFn): ToolSpec[] {
   return [
     {
       name: 'take_screenshot',
-      description:
-        'Capture a PNG of the current Onshape viewport after applying a camera preset. ' +
-        'Ortho views (front/back/left/right/top/bottom) and isometric use the app\'s own keyboard shortcuts (Shift+Digit1–7). ' +
-        'The ¾ views have no keybindings; they click the view-cube notches (in Top view). ' +
-        'Verified: trimetric-top-right-front, trimetric-top-left-back, trimetric-top-left-front. ' +
-        'trimetric-top-right-back is NOT available — no notch path produces it reliably; use the closest verified view and rotate manually.',
+      description: 'Take a picture of the open Onshape page. For models it first turns to the given view (default isometric); "current" leaves the camera alone. Drawings are always shown as they are.',
       inputSchema: {
         type: 'object',
         properties: {
           view: {
             type: 'string',
-            description: 'Camera preset. One of: ' + ALL_VIEWS.join(', '),
             enum: ALL_VIEWS,
           },
+          region: { type: 'array', items: { type: 'number' }, description: 'Only this part: [x, y, width, height]' },
           waitMs: {
             type: 'number',
             description: 'Milliseconds to wait for the camera to settle after applying the view (default 3000).',
@@ -63,14 +65,20 @@ export function makeScreenshotTools(schedule: ScheduleFn): ToolSpec[] {
         },
       },
       handler: async (args) => {
-        const view = asString(args.view ?? 'isometric', 'view');
-        if (!ALL_VIEWS.includes(view)) {
-          throw new OnshapeError('validation', `Unknown view "${view}"`, undefined, `Choose one of: ${ALL_VIEWS.join(', ')}`);
+        const region = asRegion(args.region);
+        const requested = asString(args.view ?? 'isometric', 'view');
+        if (!ALL_VIEWS.includes(requested)) {
+          throw new OnshapeError('validation', `Unknown view "${requested}"`, undefined, `Choose one of: ${ALL_VIEWS.join(', ')}`);
         }
         const waitMs = args.waitMs != null ? asNumber(args.waitMs, 'waitMs', { positive: true, max: 60000 }) : 3000;
 
+        // The camera shortcuts mean something else in a drawing.
+        const drawing = await shim.evaluate<boolean>(`[...document.querySelectorAll('iframe')].some((f) => /drawing[^/]*\\.onshape\\.com/.test(f.src) && f.getBoundingClientRect().width > 0)`);
+        const view = drawing ? 'current' : requested;
         const hotkey = HOTKEY_VIEWS[view];
-        if (hotkey) {
+        if (view === 'current') {
+          await schedule(() => sleep(Math.min(waitMs, 500)), { kind: 'read', spacingMs: 300 });
+        } else if (hotkey) {
           await schedule(async () => {
             await shim.evaluate(keyDispatch(hotkey.code, hotkey.key));
             await sleep(waitMs);
@@ -86,13 +94,13 @@ export function makeScreenshotTools(schedule: ScheduleFn): ToolSpec[] {
           });
         }
 
-        const shot = await shim.captureScreenshot();
+        const shot = await shim.captureScreenshot(region);
         return {
           content: [
             { type: 'image', data: shot.base64, mimeType: 'image/png' },
             {
               type: 'text',
-              text: `view: ${view} — captured ${shot.width}x${shot.height}px (applied via ${hotkey ? 'hotkey' : 'view-cube notch click'}).`,
+              text: `view: ${view}, ${shot.width} x ${shot.height} px${region ? `, from ${region.x},${region.y}` : ''}`,
             },
           ],
         };

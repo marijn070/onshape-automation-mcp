@@ -140,7 +140,7 @@ export function makeVariablesTools(shimAny: typeof shim, schedule: ScheduleFn): 
     },
     {
       name: 'set_variable',
-      description: 'Set a variable in the currently open Variable Studio: locates the studio row, clicks its value input, types the new value via CDP Input.insertText (per-char keyDown/keyUp events are dropped by the React-controlled numeric input) and verifies it. Browser-driven — the active tab must show the Variable Studio in the current viewport. Clicks/typing use viewport-relative CDP coordinates (viewport-pixel caveats — the studio must be visible and not scrolled out of range). Side effect: mutates the open Variable Studio (and any linked document values it drives) — the studio is saved via an explicit save/OK control when one resolves in the live DOM, otherwise the value is reported as set-in-field but may require a manual save.',
+      description: 'Set a variable in the open Variable Studio tab. Models that use it change too.',
       inputSchema: {
         type: 'object',
         properties: {

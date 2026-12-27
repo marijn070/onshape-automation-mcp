@@ -16,7 +16,8 @@ Any MCP-compatible client (Hermes, Claude Desktop, MCP Inspector, etc.) can:
 - **Build parts** — extrude, thicken, revolve, linearly/circularly pattern, boolean, fillet, chamfer, shell, hole, mirror, move face, plane, loft, sweep, enclose, rib, wrap, split, draft, body draft, cap, face blend, replace face, modify fillet, transform
 - **Sheet metal** — base feature, flange, face flange, fold, thickness change (reform is `not_supported`)
 - **Variables** — read, set, create variable studios
-- **Analyze** — features, parts, body details, bounding box, eval_featurescript (`not_supported` — no FeatureScript engine in the browser)
+- **Drawings** — read sheets, find broken dimensions, fill in title blocks, switch configurations
+- **Analyze** — features, parts, volume and mass, bounding box, eval_featurescript (`not_supported` — no FeatureScript engine in the browser)
 - **Screenshot** the live viewport via CDP
 
 ## Architecture
@@ -54,7 +55,7 @@ logged-in tab (cad.onshape.com)
 
 ## Status
 
-**75 tools registered.**
+**82 tools registered.**
 
 | Category | Tools | Count |
 |----------|-------|-------|
@@ -65,6 +66,8 @@ logged-in tab (cad.onshape.com)
 | **Body** | `create_fillet`, `create_chamfer`, `create_shell`, `create_hole`, `create_boolean`, `create_mirror`, `create_move_face`, `create_plane`, `create_loft`, `create_sweep`, `create_enclose`, `create_rib`, `create_wrap`, `create_split`, `create_draft`, `create_body_draft`, `create_cap`, `create_face_blend`, `create_replace_face`, `create_modify_fillet`, `create_transform` | 21 |
 | **Sheet metal** | `create_sheet_metal_base_feature`, `create_sheet_metal_flange`, `create_sheet_metal_face_flange`, `create_sheet_metal_fold`, `create_sheet_metal_thickness_change`, `create_sheet_metal_reform` (`not_supported`) | 6 |
 | **Analysis** | `get_features`, `get_parts`, `get_body_details`, `get_bounding_box`, `eval_featurescript` (`not_supported`) | 5 |
+| **FeatureScript** | see [FeatureScript](#featurescript) | 7 |
+| **Drawings** | see [Drawings](#drawings) | 7 |
 | **Variables** | `get_variables`, `set_variable`, `create_variable_studio` | 3 |
 
 ## Quick start
@@ -91,6 +94,8 @@ bun run login
 
 This opens a visible window with its own profile (`~/.onshape-automation-chrome`). Sign in yourself; the window closes when it is done. After that the server starts the same profile without a window, so it cannot take focus from what you are doing. Run it again when Onshape signs you out.
 
+If the 1Password app is installed, the first sign-in also opens the page of its browser extension. Add it once and it can fill in the login from then on. Extensions are only active in this window, not in the background browser. If the background browser is still running, `bun run login` asks you to close it first.
+
 The background browser keeps running after the server stops. While it runs, other programs on this computer can control it through its local debugging port.
 
 To drive a browser you started yourself, set `ONSHAPE_AUTOMATION_CDP_PORT` to its remote debugging port. If it has several Onshape tabs, also set `ONSHAPE_AUTOMATION_TAB` (see `http://127.0.0.1:<port>/json/list`).
@@ -107,13 +112,34 @@ Writing a part as code needs no screenshots or pixel positions, so it is the mos
 | `get_featurescript_notices` | Errors, warnings and `println` output |
 | `insert_custom_feature`, `edit_custom_feature` | Use the feature in a Part Studio and check that it builds |
 
-These tools only use the visible interface, not Onshape's internal API. They can set text, number and checkbox parameters. Lists and geometry selections need a default in the code.
+These tools only use the visible interface, not Onshape's internal API. They can set text, number, checkbox and list parameters. Geometry selections need a default in the code.
 
-Every tool description takes up space in the AI client. This selection is about 5,000 characters instead of 130,000:
+## Drawings
+
+| Tool | Purpose |
+|---|---|
+| `get_drawing` | Properties, and per sheet: views with their configuration, broken dimensions, anything outside the frame or over the title block, empty title block fields. Does not open the drawing |
+| `set_drawing_properties` | Set Title 1, Title 2, Drawn by and so on; title blocks that use them update on every sheet |
+| `open_drawing_sheet` | Show a sheet, and tell when the models changed since the last update |
+| `zoom_drawing` | Zoom to an area in mm and get the formula from mm to screen position |
+| `set_drawing_configuration` | Change the configuration of a part or assembly on a sheet and report dimensions that broke |
+| `use_mouse`, `use_keyboard` | Anything else, by button label or position |
+
+Reading and setting properties use the same internal addresses as the Onshape web app, from inside the signed-in page. Onshape [does not count](https://onshape-public.github.io/docs/auth/limits/) calls from its own signed-in web pages towards the yearly API limit.
+
+Only one window can have a drawing open. The tools refuse to take over a drawing that is open elsewhere unless `takeOver` is set.
+
+## Several AI sessions at once
+
+Each server process works in a tab of its own in the shared background browser, so two sessions do not change each other's document. A tab is reused after its server has stopped.
+
+## Choosing tools
+
+Every tool description takes up space in the AI client. This selection is about 11,000 characters instead of 130,000:
 
 ```bash
 ONSHAPE_AUTOMATION_IMAGES=on-request
-ONSHAPE_AUTOMATION_TOOLS=open_page,create_feature_studio,read_feature_studio,write_feature_studio,get_featurescript_notices,insert_custom_feature,edit_custom_feature,get_features,get_parts,delete_feature,take_screenshot
+ONSHAPE_AUTOMATION_TOOLS=open_page,list_documents,create_document,find_part_studios,create_feature_studio,read_feature_studio,write_feature_studio,get_featurescript_notices,insert_custom_feature,edit_custom_feature,get_features,get_parts,get_bounding_box,get_body_details,get_variables,set_variable,delete_feature,get_drawing,set_drawing_properties,open_drawing_sheet,zoom_drawing,set_drawing_configuration,use_mouse,use_keyboard,take_screenshot
 ```
 
 ## Recording an interaction trace
@@ -145,14 +171,14 @@ Caveats:
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `ONSHAPE_AUTOMATION_TAB` | no | Explicit tab id to drive. If unset, the first `cad.onshape.com` tab is used. |
+| `ONSHAPE_AUTOMATION_TAB` | no | Explicit tab id to drive. If unset, the server uses a tab of its own. |
 | `ONSHAPE_AUTOMATION_TOOLS` | no | Comma-separated list of tools to expose (default: all). |
 | `ONSHAPE_AUTOMATION_IMAGES` | no | `on-request` returns images only from `take_screenshot`. |
 | `ONSHAPE_AUTOMATION_CHROME` | no | Browser to run (default: Chromium or Chrome from `PATH`). |
 | `ONSHAPE_AUTOMATION_PROFILE` | no | Profile folder (default `~/.onshape-automation-chrome`). |
 | `ONSHAPE_AUTOMATION_CDP_PORT` | no | Use an already running browser on this debugging port. |
 | `ONSHAPE_LOGIN`, `ONSHAPE_PASSWORD` | no | If both are set, the server fills in the sign-in form itself. `bun run login` avoids storing a password. |
-| `ONSHAPE_USER_ID` | yes for the 6 direct v14 tools (`list_documents`, `get_document`, `list_workspaces`, `find_part_studios`, `get_unit_info`, `create_document`) and for the 8 shortcut-resolution fallback tools | Your Onshape user id (24-char lowercase, `[a-z0-9]{24}`). Falls back to DOM resolution (`document.title`) for `list_documents`; raises a clear error if neither works. |
+| `ONSHAPE_USER_ID` | no | Your Onshape user id. If unset, it is read from the signed-in session. |
 | `ONSHAPE_MCP_HOST` | no | HTTP bind host (default `127.0.0.1`). |
 | `ONSHAPE_MCP_PORT` | no | HTTP bind port (default `8471`). |
 | `ONSHAPE_MCP_TOKEN` | no | If set, require `Authorization: Bearer <token>` on non-GET requests. |
@@ -164,7 +190,7 @@ Caveats:
 - **UI-driven flows can break.** Tools rely on live-DOM control discovery and never hardcode selectors. If Onshape renames a control, a tool raises `not_supported` rather than silently misbehaving — that is the intended behavior.
 - **Coordinates are viewport-relative.** Sketch tools take viewport pixel coordinates (`take_screenshot` first to inspect). Tools are best-effort and unverified live.
 - **Unverifiable steps raise errors.** Any step that can't be verified — locating a control, committing a feature, detecting a new feature in the tree — throws `not_supported` with a reason instead of claiming success.
-- **Shallow DOM surface.** Tools read whatever the app exposes in the DOM (the feature tree, the Parts list, document structure). 3D geometry detection (bounding box, body details) is best-effort and may be incomplete; `get_bounding_box` / `get_body_details` are DOM-only and labeled as such.
+- **Shallow DOM surface.** Tools read whatever the app exposes in the DOM (the feature tree, the Parts list, document structure). `get_bounding_box` and `get_body_details` report real measurements, but always for the default configuration.
 - **`eval_featurescript` and `create_sheet_metal_reform`** are `not_supported` by design (no FeatureScript engine in the browser; reform flow is not drivable reliably via CDP).
 - **Account-level operations are out of scope.** New document/part studio creation is supported; deletions/replacement/removal stay in Onshape and are done manually.
 - **Limited tests.** `bun test` covers helpers, not the tools against live Onshape. Verify against your own sandbox document.

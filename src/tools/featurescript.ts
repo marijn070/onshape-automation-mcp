@@ -1,78 +1,17 @@
 import { OnshapeError } from '../errors';
 import { asString } from '../validate';
-import type * as shimModule from '../shim';
+import { cacheUserId, resolveUserId } from '../userId';
 import type { ScheduleFn } from '../rateLimiter';
 import type { ToolSpec } from '../toolTypes';
+import {
+  clickElement, EDITOR, FEATURE_NAME, FEATURES, js, openTab, parseDocumentUrl, readParams, setParams, sleep, tabNames, TABS, waitFor, waitForActiveTab,
+  type Param, type Shim,
+} from '../page';
 
-type Shim = typeof shimModule;
-interface Point { x: number; y: number }
 export interface Notice { source: string; stale: boolean; level: string; message: string; at: string[] }
-interface Param { id: string; label: string; kind: 'text' | 'checkbox' | 'other'; value: string }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const js = (value: unknown) => JSON.stringify(value);
-
-const SIGNED_OUT = '__signed_out__';
-const TABS = `[...document.querySelectorAll('.os-tab-bar-tab')]`;
-const TAB_NAME = `((t) => (t.querySelector('.os-tab-name')?.textContent || '').trim())`;
-const FEATURES = `[...document.querySelectorAll('div.os-list-item[data-id]')]`;
-const FEATURE_NAME = `((f) => (f.querySelector('.os-list-item-name')?.textContent || f.textContent || '').trim())`;
 const DIALOG = `document.querySelector('.ns-dialog-panel.feature-dialog')`;
-const EDITOR = `document.querySelector('.ace_editor')?.env?.editor`;
 const COMMIT = `[...document.querySelectorAll('.tool.is-button')].find((b) => b.getBoundingClientRect().width > 0 && b.textContent.trim() === 'Commit')`;
-
-async function waitFor<T>(shim: Shim, expression: string, what: string, timeoutMs = 8_000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const value = await shim.evaluate<T>(expression);
-    if (value) return value;
-    if (Date.now() >= deadline) throw new OnshapeError('timeout', `Timed out waiting for ${what}`);
-    await sleep(250);
-  }
-}
-
-/** Click with real input events: Onshape ignores synthetic DOM clicks on tabs and lists. */
-async function clickElement(shim: Shim, element: string, what: string, double = false): Promise<void> {
-  const p = await waitFor<Point>(shim, `(() => {
-    const el = ${element};
-    if (!el) return null;
-    el.scrollIntoView({ block: 'nearest' });
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 ? { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) } : null;
-  })()`, what);
-  await shim.hoverAt(p.x, p.y);
-  if (double) await shim.doubleClickAt(p.x, p.y);
-  else await shim.clickAt(p.x, p.y);
-}
-
-const tabNames = async (shim: Shim) => (await shim.evaluate<string[]>(`${TABS}.map(${TAB_NAME})`)) ?? [];
-
-async function waitForActiveTab(shim: Shim): Promise<string> {
-  const tab = await waitFor<string>(shim, `(() => {
-    if (location.pathname.startsWith('/signin')) return ${js(SIGNED_OUT)};
-    const tab = document.querySelector('.os-tab-bar-tab.active');
-    if (!tab) return null;
-    const ready = ${EDITOR} || ${FEATURES}.length > 0 || !/partstudio|featurestudio|feature-studio/.test(tab.dataset.iconSrc || '');
-    return ready ? ${TAB_NAME}(tab) : null;
-  })()`, 'a document tab to load (is a document open? use open_page with its link)', 45_000);
-  if (tab === SIGNED_OUT) throw new OnshapeError('auth', 'Onshape is signed out. Ask the user to run "bun run login" in the folder of this server.');
-  return tab;
-}
-
-async function openTab(shim: Shim, name: string): Promise<void> {
-  await waitForActiveTab(shim);
-  const names = await tabNames(shim);
-  const matches = names.filter((n) => n === name).length;
-  if (matches !== 1) throw new OnshapeError('validation', `${matches} tabs are named "${name}". Tabs: ${names.join(', ')}`);
-  const active = `${TAB_NAME}(document.querySelector('.os-tab-bar-tab.active')) === ${js(name)}`;
-  if (!(await shim.evaluate<boolean>(active))) {
-    await clickElement(shim, `${TABS}.find((t) => ${TAB_NAME}(t) === ${js(name)})`, `tab "${name}"`);
-    await waitFor(shim, active, `tab "${name}" to become active`);
-    // The previous tab's content stays in the DOM for a moment after the switch.
-    await sleep(1_000);
-  }
-  await waitForActiveTab(shim);
-}
 
 async function requireEditor(shim: Shim): Promise<void> {
   await waitFor(shim, `!!${EDITOR}`, 'the Feature Studio editor (is a Feature Studio tab active?)', 10_000);
@@ -138,51 +77,14 @@ async function commitCode(shim: Shim, code: string): Promise<void> {
   await sleep(1_500); // Analysis results arrive just after the commit.
 }
 
-async function readParams(shim: Shim): Promise<Param[]> {
-  return (await shim.evaluate<Param[]>(`[...${DIALOG}.querySelectorAll('.os-parameter-list-item[data-parameter-id]')].map((item) => {
-    const input = item.querySelector('input');
-    const kind = input?.type === 'checkbox' ? 'checkbox' : input?.type === 'text' ? 'text' : 'other';
-    const label = (item.querySelector('.os-param-label')?.textContent || item.textContent || '').trim().slice(0, 60);
-    return { id: item.dataset.parameterId, label, kind, value: kind === 'checkbox' ? String(input.checked) : (input?.value ?? '') };
-  })`)) ?? [];
-}
-
-async function setParams(shim: Shim, wanted: Record<string, unknown>): Promise<void> {
-  for (const [id, raw] of Object.entries(wanted)) {
-    const params = await readParams(shim);
-    const param = params.find((p) => p.id === id);
-    if (!param) throw new OnshapeError('validation', `No parameter "${id}". Available: ${params.map((p) => p.id).join(', ')}`);
-    const value = String(raw);
-    const input = `${DIALOG}.querySelector('.os-parameter-list-item[data-parameter-id=${js(id)}] input')`;
-    if (param.kind === 'checkbox') {
-      if (value !== 'true' && value !== 'false') throw new OnshapeError('validation', `"${id}" is a checkbox: use true or false.`);
-      if (param.value !== value) await clickElement(shim, input, `checkbox "${id}"`);
-    } else if (param.kind === 'text') {
-      await clickElement(shim, input, `field "${id}"`);
-      await shim.evaluate(`(() => { const i = ${input}; i.focus(); i.select(); })()`);
-      await shim.insertText(value);
-      await shim.evaluate(`(() => { const i = ${input}; i.dispatchEvent(new Event('change', { bubbles: true })); i.blur(); })()`);
-    } else {
-      throw new OnshapeError('not_supported', `Parameter "${id}" is a list or selection, which this tool cannot set. Give it a default in the code.`);
-    }
-    await sleep(400);
-    // Set both for unreadable values and when the feature's own code blames this parameter.
-    const invalid = await shim.evaluate<string>(`${input}.classList.contains('os-invalid-textbox') ? (${input}.dataset.automationTooltipText || 'no reason given') : ''`);
-    const after = (await readParams(shim)).find((p) => p.id === id);
-    if (invalid || !after || (param.kind === 'checkbox' && after.value !== value)) {
-      throw new OnshapeError('validation', `Onshape did not accept "${value}" for "${id}" (${invalid || `it shows "${after?.value ?? ''}"`}). Nothing was changed.`);
-    }
-  }
-}
-
 /** Fill in and accept the open feature dialog. Cancels it on any problem, so nothing is left half done. */
 async function completeDialog(shim: Shim, params: Record<string, unknown>): Promise<{ name: string; params: Param[] }> {
   await waitFor(shim, `!!${DIALOG}`, 'the feature dialog');
   await sleep(500);
   try {
-    await setParams(shim, params);
+    await setParams(shim, DIALOG, params);
     const name = (await shim.evaluate<string>(`${DIALOG}.querySelector('.ns-dialog-title').textContent.trim()`)) ?? '';
-    const final = await readParams(shim);
+    const final = await readParams(shim, DIALOG);
     await clickElement(shim, `${DIALOG}.querySelector('.button-ok')`, 'the OK button');
     await waitFor(shim, `!${DIALOG}`, 'the feature dialog to close', 10_000);
     return { name, params: final };
@@ -212,18 +114,9 @@ function asParams(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-export function parseDocumentUrl(value: string): string {
-  let url: URL;
-  try { url = new URL(value); } catch { throw new OnshapeError('validation', `Not a URL: ${value}`); }
-  if (url.origin !== 'https://cad.onshape.com' || !url.pathname.startsWith('/documents/')) {
-    throw new OnshapeError('validation', 'Only https://cad.onshape.com/documents/... links can be opened.');
-  }
-  return url.href;
-}
-
 const PARAMETERS = {
   type: 'object',
-  description: 'Values by parameter id as written in the code (definition.<id>), e.g. {"width": "80 mm", "rounded": true}. Omitted ones keep their value.',
+  description: 'Values by parameter id as written in the code (definition.<id>), e.g. {"width": "80 mm", "rounded": true}. For lists, use the option name shown. Omitted ones keep their value.',
 };
 
 export function makeFeatureScriptTools(shim: Shim, schedule: ScheduleFn): ToolSpec[] {
@@ -243,6 +136,11 @@ export function makeFeatureScriptTools(shim: Shim, schedule: ScheduleFn): ToolSp
         }
         if (args.tab !== undefined) await openTab(shim, asString(args.tab, 'tab'));
         const active = await waitForActiveTab(shim);
+        if (args.url !== undefined) {
+          // Without a sign-in Onshape still shows shared documents, but view only.
+          cacheUserId(null);
+          await resolveUserId(shim);
+        }
         return `Active tab: ${active}\nTabs: ${(await tabNames(shim)).join(', ')}`;
       }),
     },
@@ -344,7 +242,7 @@ export function makeFeatureScriptTools(shim: Shim, schedule: ScheduleFn): ToolSp
         const params = asParams(args.parameters);
         if (args.tab !== undefined) await openTab(shim, asString(args.tab, 'tab'));
         await waitForActiveTab(shim);
-        await clickElement(shim, `${FEATURES}.find((f) => ${FEATURE_NAME}(f) === ${js(feature)})`, `"${feature}" in the feature tree`, true);
+        await clickElement(shim, `${FEATURES}.find((f) => ${FEATURE_NAME}(f) === ${js(feature)})`, `"${feature}" in the feature tree`, 'double');
         return describeResult(shim, await completeDialog(shim, params));
       }),
     },

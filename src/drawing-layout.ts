@@ -171,6 +171,33 @@ function crosses(a: Point2, b: Point2, c: Point2, d: Point2): boolean {
   return turn(a, b, c) !== turn(a, b, d) && turn(c, d, a) !== turn(c, d, b);
 }
 
+interface Stroke { line: ViewLine; at: Point2; a: Point2; b: Point2; length: number }
+/** The straight lines of a view, where they are on the sheet. */
+const strokes = (view: ViewShape): Stroke[] => view.lines.filter((l) => l.type === 'line' && l.data.start && l.data.end).map((line) => {
+  const [at, a, b] = [middleOf(line), line.data.start!, line.data.end!].map((p) => view.toSheet(view.project(p))) as [Point2, Point2, Point2];
+  return { line, at, a, b, length: Math.hypot(a.x - b.x, a.y - b.y) };
+});
+
+/** Whether a part has lines on all four sides of a point, so that the point lies on it. */
+function surrounds(lines: Stroke[], p: Point2): boolean {
+  const sides = { left: false, right: false, below: false, above: false };
+  for (const { a, b } of lines) {
+    if ((a.y > p.y) !== (b.y > p.y)) sides[a.x + ((p.y - a.y) * (b.x - a.x)) / (b.y - a.y) < p.x ? 'left' : 'right'] = true;
+    if ((a.x > p.x) !== (b.x > p.x)) sides[a.y + ((p.x - a.x) * (b.y - a.y)) / (b.x - a.x) < p.y ? 'below' : 'above'] = true;
+  }
+  return Object.values(sides).every(Boolean);
+}
+
+/** A check whether something round on the sheet lies over the model. `parts` are the occurrences of single parts. */
+export function modelCover(view: ViewShape, parts: string[]): (p: Point2, radius: number) => boolean {
+  const lines = strokes(view);
+  const perPart = parts.map((part) => lines.filter((l) => within(l.line.deterministicId, [part]))).filter((own) => own.length > 0);
+  return (p, radius) => lines.some((l) => distanceTo(p, l.a, l.b) < radius) || perPart.some((own) => surrounds(own, p));
+}
+
+/** The parts of a list that are not themselves made of listed parts. */
+export const singleParts = (items: BomItem[]) => items.filter((i) => !i.listed?.length).flatMap((i) => i.occurrences);
+
 /** Positions around a box, pulled in where they would leave the frame. */
 function ring(box: Extent, away: number, frame: Extent, margin: number): Point2[] {
   const min = { x: Math.max(box.min.x - away, frame.min.x + margin), y: Math.max(box.min.y - away, frame.min.y + margin) };
@@ -180,10 +207,8 @@ function ring(box: Extent, away: number, frame: Extent, margin: number): Point2[
 }
 
 /** Point at each item with a balloon around the view, with short arrows that stay clear of the other balloons. `taken` must leave out the view itself. */
-export function placeBalloons(view: ViewShape, items: BomItem[], taken: Extent[], frame: Extent): { placed: PlacedBalloon[]; missing: string[] } {
-  const straight = view.lines.filter((l) => l.type === 'line' && l.data.start && l.data.end)
-    .map((line) => ({ line, at: view.toSheet(view.project(middleOf(line))), a: view.toSheet(view.project(line.data.start!)), b: view.toSheet(view.project(line.data.end!)) }))
-    .map((l) => ({ ...l, length: Math.hypot(l.a.x - l.b.x, l.a.y - l.b.y) }));
+export function placeBalloons(view: ViewShape, items: BomItem[], taken: Extent[], frame: Extent, covers = modelCover(view, singleParts(items))): { placed: PlacedBalloon[]; missing: string[] } {
+  const straight = strokes(view);
   const missing: string[] = [];
   const anchors = items.flatMap((item) => {
     const own = straight.filter((l) => within(l.line.deterministicId, item.occurrences) && !within(l.line.deterministicId, item.listed ?? []));
@@ -205,7 +230,7 @@ export function placeBalloons(view: ViewShape, items: BomItem[], taken: Extent[]
   const reach = BALLOON_RADIUS + 1;
   const box = (p: Point2): Extent => ({ min: { x: p.x - reach, y: p.y - reach }, max: { x: p.x + reach, y: p.y + reach } });
   const around = [12, 25].flatMap((away) => ring(view.onSheet, away, frame, reach + 1));
-  const open = around.filter((p) => inside(box(p), frame) && !taken.some((t) => overlaps(t, box(p))) && !straight.some((l) => distanceTo(p, l.a, l.b) < reach));
+  const open = around.filter((p) => inside(box(p), frame) && !taken.some((t) => overlaps(t, box(p))) && !covers(p, reach));
   const placed: PlacedBalloon[] = [];
   const arrows: Array<[Point2, Point2]> = [];
   // Outermost parts first: they have the shortest arrows, and the others can go around them.

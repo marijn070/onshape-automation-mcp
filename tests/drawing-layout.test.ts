@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { cornerAt, describeView, overlaps, placeBalloons, placeDimension, readView, type Extent, type ViewLine } from '../src/drawing-layout';
+import { cornerAt, describeView, modelCover, overlaps, placeBalloons, placeDimension, readView, type Extent, type ViewLine } from '../src/drawing-layout';
 import { alreadyThere, asDimensions, bomItems, isMisnumbered, takenAreas, viewNames, type BomTable } from '../src/tools/annotations';
 import type { Sheet } from '../src/tools/drawings';
 
@@ -79,6 +79,13 @@ test('a subassembly gets a balloon only for parts without a number of their own'
   expect(numbers(readView('Front', bend, matrix))).toMatchObject({ placed: [{ item: '1.1' }], missing: [] });
   expect(numbers(readView('Front', [...bend, ...box('base.steel', 300, 0, 100, 100)], matrix)).placed.map((p) => p.item).sort()).toEqual(['1', '1.1']);
 });
+test('a balloon covers the model on a line and on a face, not next to a part or between parts', () => {
+  const covers = modelCover(readView('Front', [...box('p', 0, 0, 1000, 1000), ...box('q', 2000, 0, 1000, 1000)], matrix), ['p', 'q']);
+  expect(covers({ x: 100, y: 150 }, 5)).toBe(true);
+  expect(covers({ x: 150, y: 150 }, 5)).toBe(true);
+  expect(covers({ x: 92, y: 150 }, 5)).toBe(false);
+  expect(covers({ x: 250, y: 150 }, 5)).toBe(false);
+});
 test('a balloon is wrong when its part has another number now', () => {
   const now = [{ item: '1', name: 'base', occurrences: ['base'] }, { item: '1.1', name: 'bend', occurrences: ['base.bend'] }, { item: '2', name: 'side', occurrences: ['side'] }];
   const wrong = (contents: string, deterministicId?: string) => isMisnumbered({ contents, leaderPosition: { deterministicId } }, now);
@@ -89,6 +96,8 @@ test('a balloon is wrong when its part has another number now', () => {
   expect(wrong('glue', 'side.a')).toBe(false);
   expect(wrong('1', 'unlisted.a')).toBe(false);
   expect(wrong('1')).toBe(false);
+  expect(isMisnumbered({ contents: '2', isDangling: true }, now)).toBe(true);
+  expect(isMisnumbered({ contents: 'glue', isDangling: true }, now)).toBe(false);
 });
 test('a dimension counts as present only in the same view, direction and place', () => {
   const existing: Sheet = { name: 'S', width: 420, height: 297, views: [], annotations: [{ type: 'Onshape::Dimension::LineToLine', lineToLineDimension: { measurement: 600, rotation: 180, edge1: { viewId: 'v' }, boundingBoxPoints: { min: { x: 70, y: 100 }, max: { x: 130, y: 120 } } } }] };

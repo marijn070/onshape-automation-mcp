@@ -124,7 +124,7 @@ These tools only use the visible interface, not Onshape's internal API. They can
 | `zoom_drawing` | Zoom to an area in mm and get the formula from mm to screen position |
 | `get_drawing_view` | Real size of the views on a sheet and where their lines are, in mm |
 | `add_dimensions` | Place all horizontal and vertical dimensions of a sheet in one call, attached to the model |
-| `add_balloons` | Number the parts in an assembly view from the parts list on the drawing |
+| `add_balloons` | Number the parts in an assembly view from the parts list on the drawing. After a change of configuration it also replaces balloons that lost their part, have an old number or cover the model |
 | `remove_broken_annotations` | Delete dimensions and balloons that lost what they were attached to |
 | `get_properties` | Name, part number, description and material of all parts or an assembly, in every configuration |
 | `set_properties` | Fill in those values per configuration in one call, and read them back |

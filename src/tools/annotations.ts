@@ -2,7 +2,7 @@ import { OnshapeError } from '../errors';
 import { asNumber, asString } from '../validate';
 import type { ScheduleFn } from '../rateLimiter';
 import type { ToolSpec } from '../toolTypes';
-import { describeView, lineStrip, placeBalloons, placeDimension, readView, within, type BomItem, type Corner, type DimensionRequest, type Direction, type Extent, type PlacedDimension, type Point2, type Side, type ViewLine, type ViewShape } from '../drawing-layout';
+import { describeView, lineStrip, placeBalloons, modelCover, placeDimension, readView, singleParts, within, type BomItem, type Corner, type DimensionRequest, type Direction, type Extent, type PlacedDimension, type Point2, type Side, type ViewLine, type ViewShape } from '../drawing-layout';
 import { pageApi, sleep, type Shim, type Tab } from '../page';
 import { bodyOf, brokenBecause, exportSheets, findDrawing, frameOf, misplaced, plainText, TAB, viewMargin, type Annotation, type Reference, type Sheet, type View } from './drawings';
 
@@ -17,7 +17,7 @@ export interface BomTable {
 }
 interface Bom { headers: Array<{ id: string; propertyName: string }>; rows: Array<{ relatedOccurrences?: string[]; headerIdToValue: Record<string, unknown> }> }
 interface Dimension { displayedValue?: string; measurement?: number; isDangling?: boolean; rotation?: number; boundingBoxPoints?: Extent; textPosition?: { coordinate: number[] }; point1?: { coordinate: number[] }; point2?: { coordinate: number[] } }
-interface Callout { logicalId?: string; contents?: string; leaderPosition?: { viewId?: string; deterministicId?: string } }
+interface Callout { logicalId?: string; isDangling?: boolean; contents?: string; position?: { coordinate: number[] }; boundingBoxPoints?: Extent; leaderPosition?: { viewId?: string; deterministicId?: string } }
 
 /** Send changes to a drawing and wait until Onshape made them. Returns the ids of what was created. */
 async function modifyDrawing(shim: Shim, tab: Tab, request: Record<string, unknown>): Promise<string[]> {
@@ -183,11 +183,13 @@ async function readBom(shim: Shim, tab: Tab, sheets: Sheet[], sheet: Sheet, view
   return bomItems(await pageApi<Bom>(shim, `/api/v10/assemblies/d/${documentId}/${where}/e/${elementId}/bom?${query}`), table);
 }
 
-/** Whether a balloon points at a part that now has another number, as after a change of configuration. */
-export function isMisnumbered({ contents, leaderPosition }: Callout, items: BomItem[]): boolean {
+/** Whether a balloon lost its part, or points at one that now has another number, as after a change of configuration. */
+export function isMisnumbered({ contents, isDangling, leaderPosition }: Callout, items: BomItem[]): boolean {
   const number = plainText(contents ?? '');
+  if (!/^\d+(\.\d+)*$/.test(number)) return false;
+  if (isDangling) return true;
   const part = leaderPosition?.deterministicId;
-  if (!part || !/^\d+(\.\d+)*$/.test(number)) return false;
+  if (!part) return false;
   return items.some((i) => within(part, i.occurrences)) && !within(part, items.find((i) => i.item === number)?.occurrences ?? []);
 }
 
@@ -282,7 +284,7 @@ export function makeAnnotationTools(shim: Shim, schedule: ScheduleFn): ToolSpec[
     },
     {
       name: 'add_balloons',
-      description: 'Give the parts in an assembly view a balloon with their number from the parts list on the drawing. Parts that already have one in that view are skipped, and balloons whose part has another number now are replaced. Works without opening the drawing.',
+      description: 'Give the parts in an assembly view a balloon with their number from the parts list on the drawing. Parts that already have one in that view are skipped, and balloons that lost their part, have an old number or cover the model are placed again. Use it after a change of configuration too. Works without opening the drawing.',
       inputSchema: {
         type: 'object',
         properties: { tab: TAB, sheet: SHEET, view: { type: 'string', description: 'For example "Isometric"' }, items: { type: 'array', items: { type: 'string' }, description: 'Only these numbers, e.g. ["1.1", "3"]. Default: all parts.' } },
@@ -302,14 +304,31 @@ export function makeAnnotationTools(shim: Shim, schedule: ScheduleFn): ToolSpec[
         const number = (c: Callout) => plainText(c.contents ?? '');
         const balloons = sheet.annotations.filter((a) => a.type === 'Onshape::Callout').map((a) => a.callout as Callout).filter((c) => c.leaderPosition?.viewId === view.viewId);
         const wrong = balloons.filter((c) => c.logicalId && (only === undefined || only.includes(number(c))) && isMisnumbered(c, all));
-        const present = new Set(balloons.filter((c) => !wrong.includes(c)).map(number));
-        const rest = { ...sheet, annotations: sheet.annotations.filter((a) => !wrong.includes(a.callout as Callout)) };
-        const { placed, missing } = placeBalloons(shape, all.filter((i) => (only === undefined || only.includes(i.item)) && !present.has(i.item)), takenAreas(rest, view), frameOf(sheet));
+        const covers = modelCover(shape, singleParts(all));
+        // The model can grow over a balloon, as the balloon stays where it was.
+        const covering = balloons.filter((c) => {
+          const [box, at] = [c.boundingBoxPoints, c.position?.coordinate];
+          if (!c.logicalId || !box || !at || wrong.includes(c) || (only !== undefined && !only.includes(number(c))) || !all.some((i) => i.item === number(c))) return false;
+          return covers({ x: at[0]!, y: at[1]! }, (box.max.x - box.min.x) / 2);
+        });
+        // Of several balloons with one number, only the user knows which part each is for.
+        const movable = covering.filter((c) => balloons.filter((o) => number(o) === number(c)).length === 1);
+        const old = [...wrong, ...movable];
+        const present = new Set(balloons.filter((c) => !old.includes(c)).map(number));
+        const rest = { ...sheet, annotations: sheet.annotations.filter((a) => !old.includes(a.callout as Callout)) };
+        const { placed, missing } = placeBalloons(shape, all.filter((i) => (only === undefined || only.includes(i.item)) && !present.has(i.item)), takenAreas(rest, view), frameOf(sheet), covers);
         const hidden = missing.length > 0 ? `\nNot visible in this view: ${missing.join(', ')}.` : '';
-        if (placed.length === 0 && wrong.length === 0) return `No balloons to add in ${viewName}.${present.size > 0 ? ` Already there: ${[...present].join(', ')}.` : ''}${hidden}`;
+        if (placed.length === 0 && old.length === 0 && covering.length === 0) return `No balloons to add in ${viewName}.${present.size > 0 ? ` Already there: ${[...present].join(', ')}.` : ''}${hidden}`;
         if (placed.length > 0) await modifyDrawing(shim, tab, { messageName: 'onshapeCreateAnnotations', annotations: placed.map((p) => balloonAnnotation(p.item, p.position, view.viewId!, p.line, p.coordinate)) });
-        if (wrong.length > 0) await modifyDrawing(shim, tab, { messageName: 'onshapeDeleteEntities', entities: wrong.map((c) => c.logicalId) });
-        const removed = wrong.length > 0 ? `\nRemoved because they pointed at a part that has another number now: ${wrong.map(number).join(', ')}.` : '';
+        // A balloon whose part is hidden in this view cannot be placed again, so it stays where it is.
+        const moved = movable.filter((c) => placed.some((p) => p.item === number(c)));
+        const gone = [...wrong, ...moved].map((c) => c.logicalId);
+        if (gone.length > 0) await modifyDrawing(shim, tab, { messageName: 'onshapeDeleteEntities', entities: gone });
+        const removed = [
+          wrong.length > 0 ? `\nRemoved because their part is gone or has another number now: ${wrong.map(number).join(', ')}.` : '',
+          moved.length > 0 ? `\nMoved because they covered the model: ${moved.map(number).join(', ')}.` : '',
+          covering.length > moved.length ? `\nStill covering the model, move by hand: ${covering.filter((c) => !moved.includes(c)).map(number).join(', ')}.` : '',
+        ].join('');
         const after = (await exportSheets(shim, tab)).find((s) => s.name === name);
         return `Placed ${placed.length} balloons in ${viewName}: ${placed.map((p) => `${p.item} ${p.name}`).join(', ') || 'none'}.${removed}${hidden}${crowded(placed.filter((p) => !p.free).map((p) => p.item))}${problems(after)}`;
       }),
